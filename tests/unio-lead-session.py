@@ -628,6 +628,131 @@ def run_suite(base):
     print('ok mutating controls need the current owner; stale views are '
           'labelled historical', flush=True)
 
+    # 15. Stale persisted waiting flag after completion-cleanup contention
+    #     must not be resurrected by registering a new worker without
+    #     `worker wait`, while genuine active waits, pending wakeups,
+    #     completion Unknown/rejected behavior, replay, STOP and ownership
+    #     stay intact (zero real provider calls).
+    ws = Workspace(base)
+    ws.start()
+    ws.worker('register', 'w1')
+    ws.worker('wait')
+    ws.worker('terminal', 'w1')
+    rev1 = ws.run('r1', 'review w1 outcome\n')
+    assert rev1['turn_completed'] is True and rev1['kind'] == 'review'
+    state_path = ws.root / 'coord' / 'lead-effort' / (ws.sid + '.json')
+    doc = json.loads(state_path.read_text())
+    assert doc['waiting'] is False
+    # Reproduce the exact stale persisted waiting flag left by contention.
+    doc['waiting'] = True
+    fd = os.open(state_path, os.O_WRONLY | os.O_TRUNC)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(doc, stream)
+    os.chmod(state_path, 0o600)
+    before_status = ws.status()
+    assert before_status['waiting'] is False
+    assert before_status['effort_display']['active_status'] == 'idle'
+    assert before_status['last_turn']['status'] == 'completed'
+    before_rpc = len(ws.rpc_log())
+    reg2 = ws.worker('register', 'w2')
+    assert reg2['waiting'] is False
+    assert ws.status()['waiting'] is False
+    assert ws.status()['effort_display']['active_status'] == 'idle'
+    assert json.loads(state_path.read_text())['waiting'] is False
+    assert len(ws.rpc_log()) == before_rpc  # zero provider calls
+    # Exact idempotent replay still makes zero new calls.
+    replay1 = ws.run('r1', 'review w1 outcome\n')
+    assert replay1['turn_id'] == rev1['turn_id'] and replay1['turn_completed'] is True
+    assert len(ws.rpc_log()) == before_rpc
+    # Terminal event without `worker wait` queues 1 wakeup while waiting stays False.
+    term2 = ws.worker('terminal', 'w2')
+    assert term2['waiting'] is False and term2['pending_wakeups'] == 1
+    assert ws.status()['waiting'] is False
+    rev2 = ws.run('r2', 'review w2 outcome\n')
+    assert rev2['kind'] == 'review' and rev2['effort'] == 'xhigh'
+    # Genuine wait on a non-terminal worker stays True across registration.
+    ws.worker('register', 'w3')
+    assert ws.worker('wait')['waiting'] is True
+    assert ws.worker('register', 'w4')['waiting'] is True
+    assert ws.status()['waiting'] is True
+    assert ws.status()['effort_display']['active_status'] == 'waiting'
+    # Genuine pending wakeup keeps waiting True across registration even
+    # when all prior workers are already terminal.
+    ws_wk = Workspace(base)
+    ws_wk.start()
+    ws_wk.worker('register', 'w1')
+    ws_wk.worker('wait')
+    ws_wk.worker('terminal', 'w1')
+    assert ws_wk.worker('register', 'w2')['waiting'] is True
+    assert ws_wk.status()['waiting'] is True
+    wk_rev1 = ws_wk.run('r1', 'review w1 while w2 runs\n')
+    assert wk_rev1['kind'] == 'review'
+    assert ws_wk.status()['waiting'] is True  # w2 is still registered
+    ws_wk.worker('terminal', 'w2')
+    assert ws_wk.status()['waiting'] is True  # w2 wakeup still pending
+    wk_rev2 = ws_wk.run('r2', 'review w2 final\n')
+    assert wk_rev2['kind'] == 'review'
+    assert ws_wk.status()['waiting'] is False
+    assert json.loads((ws_wk.root / 'coord' / 'lead-effort'
+                       / (ws_wk.sid + '.json')).read_text())['waiting'] is False
+    # Completion Unknown keeps existing behavior (no cleanup) and still
+    # refuses to resurrect waiting on worker registration without wait.
+    ws_unk = Workspace(base)
+    ws_unk.start()
+    ws_unk.worker('register', 'w1')
+    ws_unk.worker('wait')
+    ws_unk.worker('terminal', 'w1')
+    ws_unk.set_behavior(behavior='hold')
+    held, held_code = ws_unk.run_exit('r1', 'held review\n')
+    assert held_code == 6 and held['delivery'] == 'unknown'
+    assert held['turn_status'] is None
+    assert ws_unk.status()['waiting'] is False
+    assert ws_unk.status()['state'] == 'running'
+    unk_path = ws_unk.root / 'coord' / 'lead-effort' / (ws_unk.sid + '.json')
+    assert json.loads(unk_path.read_text())['waiting'] is True
+    assert ws_unk.worker('register', 'w2')['waiting'] is False
+    assert ws_unk.status()['waiting'] is False
+    assert ws_unk.status()['state'] == 'running'
+    # Typed rejection preserves wakeup and genuine waiting across registration.
+    ws_rej = Workspace(base)
+    ws_rej.start()
+    ws_rej.worker('register', 'w1')
+    ws_rej.worker('wait')
+    ws_rej.worker('terminal', 'w1')
+    ws_rej.set_behavior(behavior='reject')
+    rej, rej_code = ws_rej.run_exit('r1', 'rejected review\n')
+    assert rej_code == 2 and rej['delivery'] == 'rejected'
+    assert ws_rej.status()['waiting'] is True
+    assert ws_rej.worker('register', 'w2')['waiting'] is True
+    # STOP and ownership lock stay enforced across stale-wait cleanup.
+    ws_stop = Workspace(base)
+    stopped_sid = ws_stop.start()['session_id']
+    ws_stop.worker('register', 'w1')
+    ws_stop.worker('wait')
+    ws_stop.worker('terminal', 'w1')
+    ws_stop.run('r1', 'complete before stop\n')
+    stop_path = ws_stop.root / 'coord' / 'lead-effort' / (stopped_sid + '.json')
+    stop_doc = json.loads(stop_path.read_text())
+    stop_doc['waiting'] = True
+    fd = os.open(stop_path, os.O_WRONLY | os.O_TRUNC)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(stop_doc, stream)
+    os.chmod(stop_path, 0o600)
+    ws_stop.stop()
+    reg_stop = ws_stop.worker('register', 'w2')
+    assert reg_stop['waiting'] is False and reg_stop['stopped'] is True
+    assert 'stopped' in refuses(['--project', str(ws_stop.root), 'run',
+                                 '--file', ws_stop.input('blocked\n'),
+                                 '--request-id', 'r2', '--json'])
+    ws_stop._sid = None
+    ws_stop.start()
+    assert 'workspace owner mismatch' in refuses(
+        ['--project', str(ws_stop.root), 'worker', 'register', 'w3',
+         '--session', stopped_sid, '--json'])
+    print('ok stale waiting never resurrects on register; genuine waits, '
+          'wakeups, Unknown/rejected, STOP and ownership stay intact',
+          flush=True)
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix='lead-session-') as base:
