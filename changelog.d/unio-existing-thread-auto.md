@@ -28,10 +28,14 @@ pin/suspend automation; `auto resume` is authority only. Additive attach
 surface: metadata-only read_latest_turn, read-only feature_probe, the `auto`
 journal source. Effective provider effort remains Unknown; no feature flag
 is flipped; no turn/start, thread resume/start/fork, no new thread, no
-extra inference during a wait. Proven by tests/unio-lead-session-auto.py
-(deterministic fake transport, two worker tasks): LOW waiting, exact-attempt
-wake for XHIGH before substantive work, obsolete completion ignored, manual
-override, interrupted Unknown, failed setter (unavailable + uncertain with
-no blind retry), same-thread history, request-mode display, no extra calls.
+extra inference during a wait. Proven by tests/unio-lead-session-auto.py and
+tests/unio-lead-session-auto-lifecycle.py (deterministic fake transport,
+offline fixtures): LOW waiting, exact-attempt wake for XHIGH before
+substantive work, obsolete completion ignored, manual override,
+interrupted Unknown, failed setter (unavailable + uncertain with no blind
+retry), same-thread history, request-mode display, no extra calls,
+bounded transient state/lock handling, non-flooding retryable admission
+skips, managed-owner guard and post-spawn rollback on start, truthful dead
+observer status, and fresh locked history retention on stop.
 Live activation in the owner's real conversation remains a separate lead
 check after independent review.

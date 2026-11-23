@@ -32157,11 +32157,10 @@ def aj_entries(root, thread_id):
     return entries
 
 
-def aj_append(root, thread_id, entry):
-    """Append ONE durable receipt line; refuse without ever truncating."""
+def _aj_check_room(root, thread_id, entry):
+    """Verify the auto journal has durable room without creating or mutating."""
     _validate_aj_entry(entry)
     path = _aj_path(root, thread_id)
-    at._attach_dir(root)
     ml.safe_path(path)
     entries = aj_entries(root, thread_id)
     if len(entries) >= AJ_ENTRIES_BOUND:
@@ -32172,6 +32171,14 @@ def aj_append(root, thread_id, entry):
         raise at.Refusal('the automatic effort journal is full (bytes); no '
                          'entry is recorded and old receipts are never '
                          'truncated')
+    return path, line
+
+
+def aj_append(root, thread_id, entry):
+    """Append ONE durable receipt line; refuse without ever truncating."""
+    _validate_aj_entry(entry)
+    at._attach_dir(root)
+    path, line = _aj_check_room(root, thread_id, entry)
     fd = None
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
@@ -32653,6 +32660,84 @@ def find_auto_record(root, thread_id=None):
     return records[0]
 
 
+TRANSIENT_STATE_ERRORS = (
+    'session state busy',
+    'session lock failed',
+    'unsafe state file',
+    'state read failed',
+    'durable state write failed',
+    'state temp cleanup failed',
+)
+
+
+def _is_transient_state_refusal(exc):
+    if not isinstance(exc, ml.Refusal):
+        return False
+    msg = str(exc)
+    return any(token in msg for token in TRANSIENT_STATE_ERRORS)
+
+
+def _format_cycle_error(exc):
+    if _is_transient_state_refusal(exc):
+        return at._bounded_utf8(
+            'temporary state/lock refusal (retryable; controller remains '
+            'active): ' + str(exc), 256)
+    if isinstance(exc, lp.Refusal):
+        return at._bounded_utf8(
+            'temporary admission refusal (retryable; no mutating call): '
+            + str(exc), 256)
+    if isinstance(exc, at.ProviderRejected):
+        return at._bounded_utf8(
+            'unsupported transport or daemon rejection: ' + str(exc), 256)
+    return at._bounded_utf8(str(exc), 256)
+
+
+def _classify_condition(root, record, attach_record, alive):
+    if not record['enabled']:
+        return {'kind': 'disabled', 'retryable': False,
+                'summary': 'automatic controller disabled'}
+    if not alive:
+        return {'kind': 'observer_dead', 'retryable': False,
+                'summary': 'recorded observer process is not alive; '
+                           'automatic effort is not running'}
+    if lp.is_project_stop_active(root) or record['suspended'] == 'stop':
+        return {'kind': 'stop', 'retryable': False,
+                'summary': record['suspended_reason'] or 'project STOP active'}
+    if record['suspended']:
+        return {'kind': 'suspended', 'retryable': False,
+                'summary': (record['suspended_reason']
+                            or ('suspended (%s)' % record['suspended']))}
+    last_err = record.get('last_cycle_error') or ''
+    if ('temporary state/lock refusal' in last_err
+            or 'temporary admission refusal' in last_err
+            or 'admission refused' in last_err):
+        return {'kind': 'temporary_refusal', 'retryable': True,
+                'summary': last_err}
+    if ((attach_record and attach_record['effort']['ack'] == 'uncertain'
+         and attach_record['effort']['owner_acknowledged'] is None)
+            or 'uncertain acknowledgement' in last_err
+            or 'no completion receipt' in last_err):
+        return {'kind': 'uncertain_outcome', 'retryable': False,
+                'summary': (last_err or 'previous effort update '
+                            'acknowledgement is uncertain')}
+    if ((attach_record and attach_record['effort']['ack'] == 'unavailable')
+            or any(token in last_err for token in (
+                'unsupported transport', 'websocket', 'not reachable',
+                'closed mid-RPC', 'does not advertise',
+                'does not expose its native model', 'attach rpc timeout',
+                'attach proxy'))):
+        return {'kind': 'unsupported_transport', 'retryable': False,
+                'summary': (last_err or 'transport or daemon effort update '
+                            'unavailable')}
+    if 'exact attempt evidence unavailable' in last_err:
+        return {'kind': 'worker_unknown', 'retryable': True,
+                'summary': last_err}
+    if last_err:
+        return {'kind': 'error', 'retryable': False, 'summary': last_err}
+    return {'kind': 'ok', 'retryable': False,
+            'summary': 'observing attached thread'}
+
+
 def _suspend(root, record, kind, reason):
     record['suspended'] = kind
     record['suspended_at'] = _now()
@@ -32876,7 +32961,7 @@ def observe_cycle(root, record):
                         and fresh_record['owner_pin'] is None:
                     at._observe(fresh_record, reading)
                     at._save_record(root, fresh_record)
-            attach_record = at._load_record(root, thread_id) or attach_record
+                    attach_record = fresh_record
             record['reanchor'] = False
         # Native manual precedence EVERY cycle: a fresh native reading
         # outside the anchors suspends automation and is never overwritten.
@@ -32892,6 +32977,7 @@ def observe_cycle(root, record):
                     fresh_record['native'] = {'effort': fresh,
                                               'updated_at': _now()}
                     at._save_record(root, fresh_record)
+                    attach_record = fresh_record
             _suspend(root, record, 'native',
                      'native manual change detected (native requested '
                      'effort is now %r); automation never overwrites it'
@@ -32941,6 +33027,20 @@ def observe_cycle(root, record):
                 _observer_log(root, thread_id,
                               '%s apply deferred: dwell' % _now())
             else:
+                decision_entry = {
+                    'v': AJ_VERSION, 'kind': 'decision', 'at': _now(),
+                    'thread_id': thread_id, 'effort': current['effort'],
+                    'signal': current['signal'], 'applied': True}
+                try:
+                    _aj_check_room(root, thread_id, decision_entry)
+                except (at.Refusal, ml.Refusal) as exc:
+                    _suspend(root, record, 'journal_full',
+                             'the automatic effort journal cannot record '
+                             'this decision: no settings call is made; %s'
+                             % exc)
+                    record['last_poll_at'] = _now()
+                    record['observer_seen_at'] = _now()
+                    return record
                 try:
                     policy_doc, lead_group, lease = lp.admit_lead(
                         root, expected_agent='codex', budget_label=None)
@@ -32952,9 +33052,16 @@ def observe_cycle(root, record):
                     finally:
                         lease.release()
                 except lp.Refusal as exc:
-                    record['last_cycle_error'] = at._bounded_utf8(
-                        'admission refused before any mutating call: '
-                        + str(exc), 256)
+                    if lp.is_project_stop_active(root):
+                        _suspend(root, record, 'stop',
+                                 'project STOP active: no connection and no '
+                                 'mutation happens while STOP holds')
+                        record['stop_held'] = True
+                        record['last_cycle_error'] = (
+                            'project STOP is active: this cycle made no '
+                            'further call')
+                        return record
+                    record['last_cycle_error'] = _format_cycle_error(exc)
                     applied = 'skipped'
                 if record['history'] \
                         and record['history'][-1]['signal'] == \
@@ -32962,17 +33069,19 @@ def observe_cycle(root, record):
                         and record['history'][-1]['effort'] == \
                         current['effort']:
                     record['history'][-1]['ack'] = applied or 'skipped'
-                try:
-                    aj_append(root, thread_id, {
-                        'v': AJ_VERSION, 'kind': 'decision', 'at': _now(),
-                        'thread_id': thread_id, 'effort': current['effort'],
-                        'signal': current['signal'],
-                        'applied': applied in ('acknowledged', 'queued')})
-                except (at.Refusal, ml.Refusal) as exc:
-                    _suspend(root, record, 'journal_full',
-                             'the automatic effort journal cannot record '
-                             'this decision: no further settings call is '
-                             'made; %s' % exc)
+                if applied in ('acknowledged', 'queued', 'unavailable',
+                               'uncertain'):
+                    try:
+                        aj_append(root, thread_id, {
+                            'v': AJ_VERSION, 'kind': 'decision', 'at': _now(),
+                            'thread_id': thread_id, 'effort': current['effort'],
+                            'signal': current['signal'],
+                            'applied': applied in ('acknowledged', 'queued')})
+                    except (at.Refusal, ml.Refusal) as exc:
+                        _suspend(root, record, 'journal_full',
+                                 'the automatic effort journal cannot record '
+                                 'this decision: no further settings call is '
+                                 'made; %s' % exc)
         elif reading['status_type'] == 'idle' and attach_record['pending']:
             # A consumed pending choice that is already the acknowledged
             # requested level: clear the queue (record-only, no RPC) on a
@@ -33013,7 +33122,7 @@ def _read_only_cycle(root, record, attach_record):
         record['last_poll_at'] = _now()
         record['observer_seen_at'] = _now()
     except (at.Refusal, ml.Refusal) as exc:
-        record['last_cycle_error'] = at._bounded_utf8(str(exc), 256)
+        record['last_cycle_error'] = _format_cycle_error(exc)
     finally:
         conn.close()
     return record
@@ -33106,6 +33215,7 @@ def cmd_start(root, args):
     policy_doc, lead_group, lease = lp.admit_lead(
         root, expected_agent='codex', budget_label=None)
     try:
+        at._refuse_active_managed_owner(root)
         attach_record = at._find_record(root, None)
         thread_id = _resolve_thread(root, args, attach_record)
         existing = find_auto_record(root, None)
@@ -33114,6 +33224,18 @@ def cmd_start(root, args):
                              'for thread %s in this workspace; stop it with '
                              'unio lead-session auto stop first'
                              % existing['thread_id'])
+        record = load_auto_record(root, thread_id)
+        if record is not None and record['enabled'] and observer_alive(record):
+            raise at.Refusal('the automatic controller for thread %s '
+                             'is already running (observer pid %d); '
+                             'stop it first with unio lead-session '
+                             'auto stop' % (thread_id,
+                                            record['observer_pid']))
+        _aj_check_room(root, thread_id, {
+            'v': AJ_VERSION, 'kind': 'lifecycle', 'at': _now(),
+            'thread_id': thread_id, 'event': 'started',
+            'detail': 'observer pid 999999999 (own process group; never the '
+                      'shared daemon)'})
         if attach_record is None:
             # Observation attach at an IDLE boundary only; ZERO settings
             # calls; never relaxes into another thread.
@@ -33191,16 +33313,16 @@ def cmd_start(root, args):
             record['quiet_polls'] = quiet
             record['dwell'] = dwell
             record['rpc_timeout'] = rpc_timeout
-        if record['enabled']:
-            if observer_alive(record):
-                raise at.Refusal('the automatic controller for thread %s '
-                                 'is already running (observer pid %d); '
-                                 'stop it first with unio lead-session '
-                                 'auto stop' % (thread_id,
-                                                record['observer_pid']))
-            record['stopped_at'] = ''
-            record['suspended'] = ''
-            record['suspended_reason'] = ''
+        if observer_alive(record):
+            raise at.Refusal('the automatic controller for thread %s '
+                             'is already running (observer pid %d); '
+                             'stop it first with unio lead-session '
+                             'auto stop' % (thread_id,
+                                            record['observer_pid']))
+        record['stopped_at'] = ''
+        record['suspended'] = ''
+        record['suspended_at'] = ''
+        record['suspended_reason'] = ''
         record['enabled'] = True
         record['feature'] = {'state': feature['state'],
                              'stage': feature['stage'],
@@ -33209,38 +33331,71 @@ def cmd_start(root, args):
         record['observer_started'] = ''
         with _auto_guard(root):
             save_auto_record(root, record)
-            observer = subprocess.Popen(
-                [sys.executable, '-B',
-                 str(Path(__file__).resolve()), '--observe',
-                 '--project', str(root), '--thread-id', thread_id,
-                 '--poll-interval', repr(poll),
-                 '--quiet-polls', str(quiet), '--dwell', repr(dwell),
-                 '--rpc-timeout', repr(rpc_timeout)],
-                cwd=str(root), stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, close_fds=True)
-            time.sleep(SPAWN_GRACE_SECONDS)
-            if observer.poll() is not None:
-                record['enabled'] = False
-                record['stopped_at'] = _now()
-                save_auto_record(root, record)
-                raise at.Refusal('the observer child exited immediately '
-                                 '(code %r); no controller was started; '
-                                 'check the attach record and thread state'
-                                 % observer.returncode)
-            started = _proc_start_time(observer.pid)
-            deadline = time.monotonic() + 1.0
-            while started is None and time.monotonic() < deadline:
+            observer = None
+            try:
+                observer = subprocess.Popen(
+                    [sys.executable, '-B',
+                     str(Path(__file__).resolve()), '--observe',
+                     '--project', str(root), '--thread-id', thread_id,
+                     '--poll-interval', repr(poll),
+                     '--quiet-polls', str(quiet), '--dwell', repr(dwell),
+                     '--rpc-timeout', repr(rpc_timeout)],
+                    cwd=str(root), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True, close_fds=True)
+                time.sleep(SPAWN_GRACE_SECONDS)
+                if observer.poll() is not None:
+                    raise at.Refusal(
+                        'the observer child exited immediately '
+                        '(code %r); no controller was started; '
+                        'check the attach record and thread state'
+                        % observer.returncode)
                 started = _proc_start_time(observer.pid)
-                time.sleep(0.02)
-            record['observer_pid'] = observer.pid
-            record['observer_started'] = started or ''
-            save_auto_record(root, record)
-            aj_append(root, thread_id, {
-                'v': AJ_VERSION, 'kind': 'lifecycle', 'at': _now(),
-                'thread_id': thread_id, 'event': 'started',
-                'detail': 'observer pid %d (own process group; never the '
-                          'shared daemon)' % observer.pid})
+                deadline = time.monotonic() + 1.0
+                while started is None and time.monotonic() < deadline:
+                    if observer.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                    started = _proc_start_time(observer.pid)
+                if not started or observer.poll() is not None:
+                    raise at.Refusal(
+                        'the observer child failed launch acknowledgement; '
+                        'no controller was started')
+                record['observer_pid'] = observer.pid
+                record['observer_started'] = started
+                if not observer_alive(record):
+                    raise at.Refusal(
+                        'the observer child did not remain alive after '
+                        'launch; no controller was started')
+                save_auto_record(root, record)
+                aj_append(root, thread_id, {
+                    'v': AJ_VERSION, 'kind': 'lifecycle', 'at': _now(),
+                    'thread_id': thread_id, 'event': 'started',
+                    'detail': 'observer pid %d (own process group; never the '
+                              'shared daemon)' % observer.pid})
+            except BaseException:
+                if observer is not None:
+                    if observer.poll() is None:
+                        _killpg(observer.pid, signal.SIGTERM)
+                        deadline = time.monotonic() + WAIT_STOP_SECONDS
+                        while (observer.poll() is None
+                               and time.monotonic() < deadline):
+                            time.sleep(0.02)
+                        if observer.poll() is None:
+                            _killpg(observer.pid, signal.SIGKILL)
+                    try:
+                        observer.wait(timeout=1.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                record['enabled'] = False
+                record['observer_pid'] = 0
+                record['observer_started'] = ''
+                record['stopped_at'] = _now()
+                try:
+                    save_auto_record(root, record)
+                except (at.Refusal, ml.Refusal):
+                    pass
+                raise
     finally:
         lease.release()
     payload = _status_payload(root, record, attach_record)
@@ -33251,9 +33406,15 @@ def cmd_start(root, args):
     return _emit(args, payload, human)
 
 
-def _mode_label(record):
+def _mode_label(record, alive=None):
     if not record['enabled']:
         return 'disabled'
+    if alive is None:
+        alive = observer_alive(record)
+    if not alive:
+        if record['suspended']:
+            return 'observer dead (%s)' % record['suspended']
+        return 'observer dead'
     if record['suspended']:
         return 'suspended (%s)' % record['suspended']
     return 'automatic'
@@ -33279,15 +33440,19 @@ def _status_payload(root, record, attach_record=None):
         pin = dict(attach_record['owner_pin']) \
             if attach_record['owner_pin'] else None
     current = record['current']
+    alive = observer_alive(record)
+    mode = _mode_label(record, alive=alive)
+    condition = _classify_condition(root, record, attach_record, alive)
     return {
         'thread_id': record['thread_id'],
-        'auto': {'enabled': record['enabled'], 'mode': _mode_label(record),
+        'auto': {'enabled': bool(record['enabled'] and alive), 'mode': mode,
                  'suspended': record['suspended'] or None,
                  'suspended_reason': record['suspended_reason'] or None,
                  'observer': {'pid': record['observer_pid'],
-                              'alive': observer_alive(record),
+                              'alive': alive,
                               'seen_at': record['observer_seen_at'] or None}},
-        'mode': _mode_label(record),
+        'mode': mode,
+        'condition': condition,
         'requested': requested,
         'pending': pending,
         'native_observed': native,
@@ -33324,6 +33489,8 @@ def cmd_status(root, args):
                      'observer': {'pid': 0, 'alive': False,
                                   'seen_at': None}},
             'mode': 'disabled',
+            'condition': {'kind': 'disabled', 'retryable': False,
+                          'summary': 'no automatic effort controller record'},
             'requested': None, 'pending': None, 'native_observed': None,
             'current': None, 'workers': [],
             'stop_active': lp.is_project_stop_active(root),
@@ -33356,12 +33523,15 @@ def cmd_stop(root, args):
     record = _resolve_existing(root, args)
     thread_id = record['thread_id']
     outcome = stop_observer_process(record)
-    record['enabled'] = False
-    record['stopped_at'] = _now()
-    record['observer_pid'] = 0
-    record['observer_started'] = ''
     with _auto_guard(root):
-        save_auto_record(root, record)
+        fresh = load_auto_record(root, thread_id)
+        if fresh is None:
+            fresh = record
+        fresh['enabled'] = False
+        fresh['stopped_at'] = _now()
+        fresh['observer_pid'] = 0
+        fresh['observer_started'] = ''
+        save_auto_record(root, fresh)
         try:
             aj_append(root, thread_id, {
                 'v': AJ_VERSION, 'kind': 'lifecycle', 'at': _now(),
@@ -33369,7 +33539,7 @@ def cmd_stop(root, args):
                 'detail': outcome[:AJ_DETAIL_BOUND]})
         except (at.Refusal, ml.Refusal):
             pass
-    payload = _status_payload(root, record)
+    payload = _status_payload(root, fresh)
     payload['stop_outcome'] = outcome
     payload['note'] = ('the observer and its own proxy children stopped; '
                        'the shared daemon, the owner TUI, workers and the '
@@ -33542,6 +33712,12 @@ def _on_term(signum, frame):
     _STOP['flag'] = True
 
 
+def _sleep_interruptible(seconds):
+    deadline = time.monotonic() + seconds
+    while not _STOP['flag'] and time.monotonic() < deadline:
+        time.sleep(min(0.1, max(0.01, seconds / 4.0)))
+
+
 def observer_main(argv=None):
     """The bounded observer loop (its own process, own process group).
 
@@ -33568,8 +33744,27 @@ def observer_main(argv=None):
     thread_id = args.thread_id
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
+    last_poll_interval = float(args.poll_interval)
     while not _STOP['flag']:
-        record = load_auto_record(root, thread_id)
+        try:
+            record = load_auto_record(root, thread_id)
+        except ml.Refusal as exc:
+            if _is_transient_state_refusal(exc):
+                _observer_log(root, thread_id,
+                              '%s temporary state refusal reading record: %s'
+                              % (_now(), exc))
+                _sleep_interruptible(last_poll_interval)
+                continue
+            _observer_log(root, thread_id,
+                          '%s state refusal reading record: %s'
+                          % (_now(), exc))
+            return 1
+        except at.Refusal as exc:
+            _observer_log(root, thread_id,
+                          '%s invalid auto record: %s' % (_now(), exc))
+            return 1
+        if record is not None:
+            last_poll_interval = record['poll_interval']
         start = dict(record) if record is not None else {}
         if record is None or not record['enabled']:
             if record is not None:
@@ -33578,6 +33773,8 @@ def observer_main(argv=None):
                         fresh = load_auto_record(root, thread_id)
                         if fresh is not None and fresh['enabled']:
                             fresh['enabled'] = False
+                            fresh['observer_pid'] = 0
+                            fresh['observer_started'] = ''
                             fresh['stopped_at'] = _now()
                             save_auto_record(root, fresh)
                 except (at.Refusal, ml.Refusal):
@@ -33587,29 +33784,40 @@ def observer_main(argv=None):
             return 0
         try:
             observed = observe_cycle(root, record)
-        except at.Refusal as exc:
+        except (at.Refusal, ml.Refusal, lp.Refusal) as exc:
             observed = record
-            observed['last_cycle_error'] = at._bounded_utf8(str(exc), 256)
-            if 'attach record' in str(exc):
+            observed['last_cycle_error'] = _format_cycle_error(exc)
+            observed['observer_seen_at'] = _now()
+            if isinstance(exc, at.Refusal) and 'attach record' in str(exc):
                 _observer_log(root, thread_id, '%s observer exit: %s'
                               % (_now(), exc))
-                with _auto_guard(root):
-                    fresh = load_auto_record(root, thread_id)
-                    if fresh is not None and fresh['enabled']:
-                        fresh['enabled'] = False
-                        fresh['stopped_at'] = _now()
-                        fresh['suspended_reason'] = at._bounded_utf8(
-                            str(exc), 256)
-                        save_auto_record(root, fresh)
-                        try:
-                            aj_append(root, thread_id, {
-                                'v': AJ_VERSION, 'kind': 'lifecycle',
-                                'at': _now(), 'thread_id': thread_id,
-                                'event': 'stopped',
-                                'detail': 'attach detached: observer '
-                                          'exited by itself'})
-                        except (at.Refusal, ml.Refusal):
-                            pass
+                try:
+                    with _auto_guard(root):
+                        fresh = load_auto_record(root, thread_id)
+                        if fresh is not None and fresh['enabled']:
+                            fresh['enabled'] = False
+                            fresh['observer_pid'] = 0
+                            fresh['observer_started'] = ''
+                            fresh['stopped_at'] = _now()
+                            fresh['suspended_reason'] = at._bounded_utf8(
+                                str(exc), 256)
+                            save_auto_record(root, fresh)
+                            try:
+                                aj_append(root, thread_id, {
+                                    'v': AJ_VERSION, 'kind': 'lifecycle',
+                                    'at': _now(), 'thread_id': thread_id,
+                                    'event': 'stopped',
+                                    'detail': 'attach detached: observer '
+                                              'exited by itself'})
+                            except (at.Refusal, ml.Refusal):
+                                pass
+                except (at.Refusal, ml.Refusal) as guard_exc:
+                    _observer_log(root, thread_id,
+                                  '%s detach cleanup deferred: %s'
+                                  % (_now(), guard_exc))
+                    if _is_transient_state_refusal(guard_exc):
+                        _sleep_interruptible(last_poll_interval)
+                        continue
                 return 0
         try:
             with _auto_guard(root):
@@ -33622,10 +33830,11 @@ def observer_main(argv=None):
         except (at.Refusal, ml.Refusal) as exc:
             _observer_log(root, thread_id, '%s record save failed: %s'
                           % (_now(), exc))
+            if _is_transient_state_refusal(exc):
+                _sleep_interruptible(observed['poll_interval'])
+                continue
             return 1
-        deadline = time.monotonic() + observed['poll_interval']
-        while not _STOP['flag'] and time.monotonic() < deadline:
-            time.sleep(min(0.1, observed['poll_interval'] / 4.0))
+        _sleep_interruptible(observed['poll_interval'])
     _observer_log(root, thread_id, '%s observer stopped by signal' % _now())
     return 0
 
@@ -34224,27 +34433,36 @@ of the SAME already-attached native thread, it observes the native
 lifecycle without per-turn lead commands and drives the REQUESTED effort
 low/xhigh of that one thread.
 
-- `auto start --thread-id ID` is the explicit owner opt-in. It reuses the
-  existing attach record (or creates one at an idle boundary with ZERO
-  settings calls; the thread must be loaded and idle — a running turn
-  refuses the start and is never touched) and spawns ONE observer child
-  in its own process group, recording its PID with the kernel process
-  start time. Admission (STOP, off holds, lead registration, group
-  capacity, the owned lease) runs before the child is spawned.
-- `auto status` is local-only (zero connections): it shows the mode
-  (`automatic` / `suspended (owner|native|stop)`), the concrete current
-  REQUESTED effort with its source and acknowledgement, the queued
-  pending choice, the native observed anchor, the exact worker-attempt
-  evidence, the feature probe and `effective: Unknown` — the native
-  current/pending/requested/acknowledged fields are retained and shown
-  separately.
-- `auto stop` signals ONLY the controller's own observer process group;
-  the shared daemon, the owner TUI, workers and the attach record are
-  never touched. `auto manual [--effort low|xhigh]` suspends automatic
-  mutations (with `--effort` it applies one concrete owner level through
-  the 0.5.33 owner manual override and pins automation off).
-  `auto resume` is owner AUTHORITY only — it never claims retroactive
-  delivery of an earlier Unknown attempt.
+- `auto start --thread-id ID` is the explicit owner opt-in. It enforces the
+  active managed-owner guard (`coord/lead-effort/owner.json`), admission
+  (STOP, off holds, lead registration, group capacity, the owned lease),
+  and auto-journal capacity before spawning ONE observer child in its own
+  process group. It reuses the existing attach record (or creates one at an
+  idle boundary with ZERO settings calls; the thread must be loaded and
+  idle — a running turn refuses the start and is never touched), verifies
+  the observer's launch acknowledgement (PID + kernel start time), and on
+  any post-spawn launch or journal failure terminates the spawned child and
+  clears the running record so no orphaned observer or false running state
+  remains.
+- `auto status` is local-only (zero connections): it checks whether the
+  recorded observer process is actually alive (`observer_alive`) and shows
+  the mode (`automatic`, `observer dead`, `suspended (owner|native|stop|journal_full)`,
+  or `disabled`), a structured `condition` distinguishing expected temporary
+  state/lock/admission refusals from unsupported transport and uncertain
+  setter outcomes, the concrete current REQUESTED effort with its source
+  and acknowledgement, the queued pending choice, the native observed
+  anchor, the exact worker-attempt evidence, the feature probe and
+  `effective: Unknown` — a dead observer never displays as running
+  automatic effort.
+- `auto stop` signals ONLY the controller's own observer process group and
+  reloads the controller record under its lock after observer exit so
+  concurrently saved observer history is retained; the shared daemon, the
+  owner TUI, workers and the attach record are never touched.
+  `auto manual [--effort low|xhigh]` suspends automatic mutations (with
+  `--effort` it applies one concrete owner level through the 0.5.33 owner
+  manual override and pins automation off). `auto resume` is owner
+  AUTHORITY only — it never claims retroactive delivery of an earlier
+  Unknown attempt.
 
 Execution lifecycle: each poll cycle is one bounded burst — the
 observer's own `codex app-server proxy` child, `initialize`, one
@@ -34261,8 +34479,11 @@ a known completed turn) and XHIGH for the next substantive turn. While a
 turn runs, the choice is only QUEUED as the attach record's pending
 choice — the running turn is never relabelled — and consumed at the next
 idle boundary. Identical decisions and settled (requested, ack) pairs are
-never re-sent (a dwell bounds mutating attempts), so a quiet observer
-costs exactly one bounded read burst per cycle and no extra calls.
+never re-sent (a dwell bounds mutating attempts); retryable admission
+skips and transient state/lock refusals stay bounded, report their
+condition without crashing or filling `auto-attempts-<hash>.jsonl` one row
+per poll, and a quiet observer costs exactly one bounded read burst per
+cycle and no extra calls.
 
 Exact activity evidence (no model text ever sets policy): worker
 completion is read ONLY from the exact registered native attempt ids —
@@ -34354,7 +34575,8 @@ the Rust supervisor pilot stay separate.
 - Tests: `tests/unio-lead-effort.py`, `tests/unio-lead-session.py`,
   `tests/unio-lead-session-codex.py`, `tests/unio-lead-session-policy.py`,
   `tests/unio-lead-session-attach.py`, `tests/unio-lead-session-auto.py`,
-  `tests/unio-managed-lead.py`, `tests/unio-managed-lead-codex.py`.
+  `tests/unio-lead-session-auto-lifecycle.py`, `tests/unio-managed-lead.py`,
+  `tests/unio-managed-lead-codex.py`.
 UNIO_ADAPTIVE_LEAD_EFFORT_MD
 # END EMBEDDED MANAGED LEAD
 # BEGIN EMBEDDED MODEL EXPERIENCE

@@ -588,27 +588,36 @@ of the SAME already-attached native thread, it observes the native
 lifecycle without per-turn lead commands and drives the REQUESTED effort
 low/xhigh of that one thread.
 
-- `auto start --thread-id ID` is the explicit owner opt-in. It reuses the
-  existing attach record (or creates one at an idle boundary with ZERO
-  settings calls; the thread must be loaded and idle — a running turn
-  refuses the start and is never touched) and spawns ONE observer child
-  in its own process group, recording its PID with the kernel process
-  start time. Admission (STOP, off holds, lead registration, group
-  capacity, the owned lease) runs before the child is spawned.
-- `auto status` is local-only (zero connections): it shows the mode
-  (`automatic` / `suspended (owner|native|stop)`), the concrete current
-  REQUESTED effort with its source and acknowledgement, the queued
-  pending choice, the native observed anchor, the exact worker-attempt
-  evidence, the feature probe and `effective: Unknown` — the native
-  current/pending/requested/acknowledged fields are retained and shown
-  separately.
-- `auto stop` signals ONLY the controller's own observer process group;
-  the shared daemon, the owner TUI, workers and the attach record are
-  never touched. `auto manual [--effort low|xhigh]` suspends automatic
-  mutations (with `--effort` it applies one concrete owner level through
-  the 0.5.33 owner manual override and pins automation off).
-  `auto resume` is owner AUTHORITY only — it never claims retroactive
-  delivery of an earlier Unknown attempt.
+- `auto start --thread-id ID` is the explicit owner opt-in. It enforces the
+  active managed-owner guard (`coord/lead-effort/owner.json`), admission
+  (STOP, off holds, lead registration, group capacity, the owned lease),
+  and auto-journal capacity before spawning ONE observer child in its own
+  process group. It reuses the existing attach record (or creates one at an
+  idle boundary with ZERO settings calls; the thread must be loaded and
+  idle — a running turn refuses the start and is never touched), verifies
+  the observer's launch acknowledgement (PID + kernel start time), and on
+  any post-spawn launch or journal failure terminates the spawned child and
+  clears the running record so no orphaned observer or false running state
+  remains.
+- `auto status` is local-only (zero connections): it checks whether the
+  recorded observer process is actually alive (`observer_alive`) and shows
+  the mode (`automatic`, `observer dead`, `suspended (owner|native|stop|journal_full)`,
+  or `disabled`), a structured `condition` distinguishing expected temporary
+  state/lock/admission refusals from unsupported transport and uncertain
+  setter outcomes, the concrete current REQUESTED effort with its source
+  and acknowledgement, the queued pending choice, the native observed
+  anchor, the exact worker-attempt evidence, the feature probe and
+  `effective: Unknown` — a dead observer never displays as running
+  automatic effort.
+- `auto stop` signals ONLY the controller's own observer process group and
+  reloads the controller record under its lock after observer exit so
+  concurrently saved observer history is retained; the shared daemon, the
+  owner TUI, workers and the attach record are never touched.
+  `auto manual [--effort low|xhigh]` suspends automatic mutations (with
+  `--effort` it applies one concrete owner level through the 0.5.33 owner
+  manual override and pins automation off). `auto resume` is owner
+  AUTHORITY only — it never claims retroactive delivery of an earlier
+  Unknown attempt.
 
 Execution lifecycle: each poll cycle is one bounded burst — the
 observer's own `codex app-server proxy` child, `initialize`, one
@@ -625,8 +634,11 @@ a known completed turn) and XHIGH for the next substantive turn. While a
 turn runs, the choice is only QUEUED as the attach record's pending
 choice — the running turn is never relabelled — and consumed at the next
 idle boundary. Identical decisions and settled (requested, ack) pairs are
-never re-sent (a dwell bounds mutating attempts), so a quiet observer
-costs exactly one bounded read burst per cycle and no extra calls.
+never re-sent (a dwell bounds mutating attempts); retryable admission
+skips and transient state/lock refusals stay bounded, report their
+condition without crashing or filling `auto-attempts-<hash>.jsonl` one row
+per poll, and a quiet observer costs exactly one bounded read burst per
+cycle and no extra calls.
 
 Exact activity evidence (no model text ever sets policy): worker
 completion is read ONLY from the exact registered native attempt ids —
@@ -718,4 +730,5 @@ the Rust supervisor pilot stay separate.
 - Tests: `tests/unio-lead-effort.py`, `tests/unio-lead-session.py`,
   `tests/unio-lead-session-codex.py`, `tests/unio-lead-session-policy.py`,
   `tests/unio-lead-session-attach.py`, `tests/unio-lead-session-auto.py`,
-  `tests/unio-managed-lead.py`, `tests/unio-managed-lead-codex.py`.
+  `tests/unio-lead-session-auto-lifecycle.py`, `tests/unio-managed-lead.py`,
+  `tests/unio-managed-lead-codex.py`.
