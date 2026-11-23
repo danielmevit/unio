@@ -241,7 +241,11 @@ def _validate_retirement(ret, doc):
         refuse()
     if ret.get('disposition') != RETIREMENT_DISPOSITION:
         refuse()
-    if ret.get('owner_cleared') is not True:
+    # `owner_cleared` is True only when the exact workspace owner record was
+    # durably removed before the claim was persisted; False marks a recorded
+    # retirement whose owner clear is not confirmed (attempt failed, or not
+    # yet reconciled). Legacy records written with True stay readable.
+    if ret.get('owner_cleared') not in (True, False):
         refuse()
     if ret.get('session_state') not in ('idle', 'terminal'):
         refuse()
@@ -426,6 +430,47 @@ def _unlink_owner(root):
             os.close(dir_fd)
     except OSError as exc:
         raise Refusal('failed to clear retired workspace owner record') from exc
+
+
+def _mark_owner_cleared(root, state, cleared):
+    """Flip only the owner-clear claim of a persisted retirement record.
+
+    The retirement reason, disposition, proof, timestamps and every other
+    field are never rewritten. `owner_cleared` becomes True only after the
+    exact owner record was durably removed, and is reset to False whenever a
+    removal attempt failed, so a failed unlink is never reported as a durable
+    owner clearance.
+    """
+    ret = state.get('retirement')
+    if ret is None or ret.get('owner_cleared') is cleared:
+        return
+    ret['owner_cleared'] = cleared
+    _save_state(root, state)
+
+
+def _clear_exact_owner(root, state, sid, owner):
+    """Remove the workspace owner record only when it is exactly this session.
+
+    Returns True when the exact owner record was present and durably removed.
+    A newer (or absent) owner record is left alone. On any removal failure the
+    persisted retirement record is reset to `owner_cleared=false` (never
+    claim a failed unlink), the owner reservation is kept, and the original
+    refusal is re-raised with the recovery hint.
+    """
+    if not (isinstance(owner, dict) and owner.get('session_id') == sid):
+        return False
+    try:
+        _unlink_owner(root)
+    except Refusal as exc:
+        _mark_owner_cleared(root, state, False)
+        raise Refusal(
+            '%s; the retirement stays recorded with owner_cleared=false and '
+            'no durable owner clearance is claimed (the owner reservation is '
+            'kept whenever the record is still present); retry the '
+            'identical retire after recovery; a newer owner is never '
+            'touched' % exc) from exc
+    _mark_owner_cleared(root, state, True)
+    return True
 
 
 def _inspect_lease(root):
@@ -1237,7 +1282,13 @@ def _format_status_human(view, disp, state):
     inact = view.get('inactivity') or {}
     if view.get('retired'):
         ret = view.get('retirement') or {}
-        inact_str = ', retired (reason: %s)' % ret.get('reason', '')
+        if ret.get('owner_cleared') is True:
+            clear_str = 'owner record cleared (owner_cleared=true)'
+        else:
+            clear_str = ('owner clear incomplete (owner_cleared=false; the '
+                         'owner record was not durably cleared)')
+        inact_str = ', retired (reason: %s; %s)' % (ret.get('reason', ''),
+                                                    clear_str)
     elif inact.get('retirable'):
         inact_str = '; retirement: proved inactive (retirable)'
     elif inact.get('missing_evidence'):
@@ -2411,6 +2462,11 @@ def _cmd_retire(root, args):
     process signals and no new session creation. Refuses on any live,
     active-worker, unacknowledged/lost-receipt, unresolved-turn, invalid,
     or conflicting owner state; repeated identical disposition is safe.
+
+    The retirement is persisted with ``owner_cleared=false`` before the
+    owner record is touched; the claim becomes ``true`` only after the exact
+    owner record was durably removed, so a failed unlink never reports a
+    durable owner clearance and keeps the owner reservation until recovery.
     """
     sid = args.session
     if not isinstance(sid, str) or not ml.SESSION_ID.fullmatch(sid):
@@ -2434,8 +2490,10 @@ def _cmd_retire(root, args):
                             'session %s is already retired with a different '
                             'reason (%r); keeping existing disposition'
                             % (sid, existing['reason']))
-                    if isinstance(owner, dict) and owner.get('session_id') == sid:
-                        _unlink_owner(root)
+                    # Reconcile only the exact old owner after a retry or a
+                    # crash between the storage operations; a newer owner is
+                    # left untouched.
+                    _clear_exact_owner(root, state, sid, owner)
                 else:
                     inactivity = _assess_inactivity(
                         root, state, view,
@@ -2454,7 +2512,10 @@ def _cmd_retire(root, args):
                         'retired_at': _now(),
                         'reason': reason,
                         'disposition': RETIREMENT_DISPOSITION,
-                        'owner_cleared': True,
+                        # The clear is NOT claimed yet: the retirement is
+                        # persisted first and owner_cleared becomes True only
+                        # after the exact owner record was durably removed.
+                        'owner_cleared': False,
                         'session_state': view['state'],
                         'generation': view['generation'],
                         'turns_completed': view['turns_completed'],
@@ -2475,15 +2536,30 @@ def _cmd_retire(root, args):
                     }
                     state['retirement'] = retirement
                     _save_state(root, state)
-                    _unlink_owner(root)
+                    # Exact owner matching was proved by the inactivity
+                    # assessment above (owner_loaded); clear only that record.
+                    if not _clear_exact_owner(root, state, sid, owner):
+                        raise Refusal(
+                            'workspace owner mismatch: session %s is not the '
+                            'current workspace owner; the retirement stays '
+                            'recorded with owner_cleared=false' % sid)
                 inactivity = _assess_inactivity(
                     root, state, view, lease={'active': False, 'meta': None})
+                retirement_view = dict(state['retirement'])
+                owner_cleared = retirement_view.get('owner_cleared') is True
+                if owner_cleared:
+                    clear_note = ('owner record cleared (owner_cleared=true)')
+                else:
+                    clear_note = ('owner clear incomplete (owner_cleared=false): '
+                                  'this retirement did not durably clear the '
+                                  'owner record')
                 payload = {
                     'session_id': sid,
                     'retired': True,
                     'already_retired': already_retired,
                     'idempotent_replay': already_retired,
                     'historical': _historical(root, sid),
+                    'owner_cleared': owner_cleared,
                     'stopped': state['stopped'],
                     'project_stop_active': lp.is_project_stop_active(root),
                     'state': view['state'],
@@ -2493,7 +2569,7 @@ def _cmd_retire(root, args):
                     'turns_completed': view['turns_completed'],
                     'turns_failed': view['turns_failed'],
                     'requests_recorded': view['requests_recorded'],
-                    'retirement': dict(state['retirement']),
+                    'retirement': retirement_view,
                     'inactivity': inactivity,
                     'effective': 'Unknown',
                     'caution': CAUTION,
@@ -2501,8 +2577,8 @@ def _cmd_retire(root, args):
                 suffix = (' (already retired; identical disposition)'
                           if already_retired else '')
                 _emit(args, payload,
-                      'lead session retired: %s (state %s, reason: %s)%s'
-                      % (sid, view['state'], reason, suffix))
+                      'lead session retired: %s (state %s, reason: %s; %s)%s'
+                      % (sid, view['state'], reason, clear_note, suffix))
     return 0
 
 

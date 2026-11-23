@@ -29,8 +29,15 @@ stdio (`--transport owned`). Covers:
 8. Authoritative STOP (`coord/STOP` and session `stopped`), normal startup
    owner/budget/STOP checks for subsequent sessions, and untouched account
    mappings / attach state.
+9. Truthful partial owner clearance: an exact owner-file unlink refusal is
+   recorded with `owner_cleared=false` while the original owner reservation
+   and failure are kept (status stays retired-but-not-historical), an
+   identical retry clears exactly the old owner, a newer owner is never
+   touched, and a directory-sync failure after the unlink (durability
+   Unknown) never claims a durable owner clearance.
 """
 import contextlib
+import errno
 import fcntl
 import importlib.util
 import io
@@ -38,6 +45,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -611,6 +619,181 @@ def run_suite(base):
     assert 'active owned lead session already running' in admit_blocked[0][1]
     print('ok missing lease closes admission race with native flock',
           flush=True)
+
+    # 11. Exact owner-file unlink refusal BEFORE the file is removed: the
+    #     retirement is recorded without claiming the clear, the original
+    #     owner reservation and failure are kept, status stays truthful, and
+    #     an identical retry after recovery clears exactly the old owner with
+    #     zero provider calls.
+    ws = RetirementWorkspace(base)
+    sid = ws.start()['session_id']
+    ws.stop()
+    owner_path = ws.owner_path()
+    owner_bytes = owner_path.read_bytes()
+    spawns_before = len(ws.spawns())
+    real_unlink = os.unlink
+
+    def refusing_unlink(path, *args, **kwargs):
+        if os.path.abspath(os.fspath(path)) == os.path.abspath(
+                os.fspath(owner_path)):
+            raise OSError(errno.EACCES, 'injected exact owner unlink refusal')
+        return real_unlink(path, *args, **kwargs)
+
+    os.unlink = refusing_unlink
+    try:
+        msg = ws.retire_refuses(sid, 'unlink fault window')
+    finally:
+        os.unlink = real_unlink
+    assert 'failed to clear retired workspace owner record' in msg
+    assert 'owner_cleared=false' in msg
+    # Original owner file kept byte-identical, still exactly this session.
+    assert owner_path.read_bytes() == owner_bytes
+    assert json.loads(owner_path.read_text())['session_id'] == sid
+    # Persisted retirement keeps reason/disposition/proof but claims no clear.
+    ret_rec = json.loads(ws.control_state_path(sid).read_text())['retirement']
+    assert ret_rec['reason'] == 'unlink fault window'
+    assert ret_rec['disposition'] == 'retired_proved_inactive'
+    assert ret_rec['owner_cleared'] is False
+    assert ret_rec['proof']['owner_matched'] is True
+    assert ret_rec['proof']['lease_free'] is True
+    retired_at = ret_rec['retired_at']
+    # Status is truthful: retired but NOT historical, owner_cleared=false.
+    st = call(['--project', str(ws.root), 'status', '--session', sid,
+               '--json'])[0]
+    assert st['retired'] is True and st['historical'] is False
+    assert st['retirement']['owner_cleared'] is False
+    human = call(['--project', str(ws.root), 'status', '--session', sid])[1]
+    assert 'owner clear incomplete' in human and 'owner_cleared=false' in human
+    assert len(ws.spawns()) == spawns_before  # zero provider spawns
+    # A differing reason still refuses; the owner record is untouched.
+    assert 'different reason' in ws.retire_refuses(sid, 'other reason')
+    assert owner_path.read_bytes() == owner_bytes
+    # Identical retry after the fault is removed clears exactly the old owner.
+    retry = ws.retire(sid, 'unlink fault window')
+    assert retry['retired'] is True and retry['already_retired'] is True
+    assert retry['idempotent_replay'] is True
+    assert retry['owner_cleared'] is True and retry['historical'] is True
+    assert retry['retirement']['owner_cleared'] is True
+    assert retry['retirement']['retired_at'] == retired_at  # provenance kept
+    assert retry['retirement']['reason'] == 'unlink fault window'
+    assert not owner_path.exists()
+    assert len(ws.spawns()) == spawns_before
+    st2 = call(['--project', str(ws.root), 'status', '--session', sid,
+                '--json'])[0]
+    assert st2['retired'] is True and st2['historical'] is True
+    assert st2['retirement']['owner_cleared'] is True
+    human2 = call(['--project', str(ws.root), 'status', '--session', sid])[1]
+    assert 'owner record cleared' in human2
+    # A newer owner is left alone by a later identical retry of the old session.
+    ws._sid = None
+    new_sid = ws.start()['session_id']
+    assert new_sid != sid
+    again = ws.retire(sid, 'unlink fault window')
+    assert again['already_retired'] is True
+    assert json.loads(owner_path.read_text())['session_id'] == new_sid
+    print('ok exact owner-unlink refusal keeps the owner reservation and a '
+          'truthful owner_cleared=false; identical retry clears only the '
+          'exact old owner', flush=True)
+
+    # 12. Unlink refusal, then a NEWER owner starts: an identical retry of the
+    #     old session reconciles only the exact old owner and leaves the newer
+    #     owner record alone; the old retirement stays owner_cleared=false.
+    ws = RetirementWorkspace(base)
+    sid = ws.start()['session_id']
+    ws.stop()
+    owner_path = ws.owner_path()
+    real_unlink = os.unlink
+
+    def refusing_unlink2(path, *args, **kwargs):
+        if os.path.abspath(os.fspath(path)) == os.path.abspath(
+                os.fspath(owner_path)):
+            raise OSError(errno.EACCES, 'injected exact owner unlink refusal')
+        return real_unlink(path, *args, **kwargs)
+
+    os.unlink = refusing_unlink2
+    try:
+        msg = ws.retire_refuses(sid, 'kept until newer owner')
+    finally:
+        os.unlink = real_unlink
+    assert 'failed to clear retired workspace owner record' in msg
+    assert json.loads(owner_path.read_text())['session_id'] == sid
+    ret_rec = json.loads(ws.control_state_path(sid).read_text())['retirement']
+    assert ret_rec['owner_cleared'] is False
+    retired_at = ret_rec['retired_at']
+    # A stopped owner may be replaced by an explicit new start.
+    ws._sid = None
+    new_sid = ws.start()['session_id']
+    assert json.loads(owner_path.read_text())['session_id'] == new_sid
+    # Identical retry of the old session: newer owner untouched, no claim.
+    retry = ws.retire(sid, 'kept until newer owner')
+    assert retry['already_retired'] is True
+    assert retry['owner_cleared'] is False
+    assert retry['retirement']['owner_cleared'] is False
+    assert retry['retirement']['retired_at'] == retired_at
+    assert retry['historical'] is True
+    assert json.loads(owner_path.read_text())['session_id'] == new_sid
+    st = call(['--project', str(ws.root), 'status', '--session', sid,
+               '--json'])[0]
+    assert st['retired'] is True and st['historical'] is True
+    assert st['retirement']['owner_cleared'] is False
+    human = call(['--project', str(ws.root), 'status', '--session', sid])[1]
+    assert 'owner clear incomplete' in human
+    print('ok retry after a newer owner started leaves the newer owner alone '
+          'and keeps the old retirement truthfully owner_cleared=false',
+          flush=True)
+
+    # 13. Failure AFTER the unlink (directory sync): the owner file is visibly
+    #     absent but durability is Unknown, so the record and every report
+    #     keep owner_cleared=false and never claim durable clearance; an
+    #     identical retry succeeds without claiming it either.
+    ws = RetirementWorkspace(base)
+    sid = ws.start()['session_id']
+    ws.stop()
+    owner_path = ws.owner_path()
+    spawns_before = len(ws.spawns())
+    real_fsync = os.fsync
+
+    def dirsync_fault(fd):
+        # Only the post-unlink directory sync faults: before the unlink the
+        # owner file still exists, so earlier durable writes pass through.
+        if (stat.S_ISDIR(os.fstat(fd).st_mode)
+                and not os.path.lexists(owner_path)):
+            raise OSError(errno.EIO,
+                          'injected directory sync failure after unlink')
+        return real_fsync(fd)
+
+    os.fsync = dirsync_fault
+    try:
+        msg = ws.retire_refuses(sid, 'dirsync fault after unlink')
+    finally:
+        os.fsync = real_fsync
+    assert 'failed to clear retired workspace owner record' in msg
+    assert 'owner_cleared=false' in msg
+    assert not owner_path.exists()  # visibly removed, durability Unknown
+    ret_rec = json.loads(ws.control_state_path(sid).read_text())['retirement']
+    assert ret_rec['owner_cleared'] is False
+    assert ret_rec['reason'] == 'dirsync fault after unlink'
+    st = call(['--project', str(ws.root), 'status', '--session', sid,
+               '--json'])[0]
+    assert st['retired'] is True and st['historical'] is True
+    assert st['retirement']['owner_cleared'] is False
+    human = call(['--project', str(ws.root), 'status', '--session', sid])[1]
+    assert 'owner clear incomplete' in human
+    assert len(ws.spawns()) == spawns_before
+    # Identical retry: succeeds, reconciles nothing (owner record already
+    # absent), and still does not claim durable owner clearance.
+    retry = ws.retire(sid, 'dirsync fault after unlink')
+    assert retry['retired'] is True and retry['already_retired'] is True
+    assert retry['owner_cleared'] is False
+    assert retry['retirement']['owner_cleared'] is False
+    assert retry['historical'] is True
+    assert not owner_path.exists()
+    assert len(ws.spawns()) == spawns_before
+    st2 = call(['--project', str(ws.root), 'status', '--session', sid,
+                '--json'])[0]
+    assert st2['retirement']['owner_cleared'] is False
+    print('ok dirsync failure after unlink never claims durable owner '
+          'clearance; status and retry keep owner_cleared=false', flush=True)
 
 
 def main():

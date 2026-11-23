@@ -15,3 +15,19 @@ outcomes, `stopped`, `coord/STOP`, and account mappings intact; repeated
 identical dispositions are idempotent, and subsequent `start` follows normal
 owner, budget, and STOP checks. Event-driven AUTO, Ocy, rollout, and desktop
 remain separate.
+
+CORRECTION (truthful partial owner clearance): the retirement record is now
+persisted with `owner_cleared=false` before the owner record is touched, and
+`owner_cleared=true` is written only after the exact owner record (`owner.json`
+naming exactly the retired session) was durably removed (unlink plus directory
+sync). A refused unlink keeps the owner reservation and the original failure,
+leaves the record at `owner_cleared=false`, and refuses with a recovery hint,
+so a failed attempt is never reported as a durable owner clearance. A failure
+after the unlink (directory sync, durability Unknown) likewise keeps
+`owner_cleared=false`; `status` and the `retire` report make an incomplete
+clear explicit. An identical retry, or a crash between the two storage writes,
+reconciles only the exact old owner and never touches a newer owner. The
+strict native lease lock and owner/control lock order, exact owner matching,
+active and Unknown refusals, backward-compatible old retirement records, and
+the no-forced-cleanup guarantee are unchanged; still zero provider calls and
+no started or replayed provider turn.
