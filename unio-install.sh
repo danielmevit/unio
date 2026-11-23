@@ -52796,6 +52796,7 @@ This helper is strictly read-only and observational:
 
 Standard library only; Python 3.11+.
 """
+import datetime
 import json
 import os
 import shlex
@@ -52803,6 +52804,9 @@ import stat
 import sys
 
 SCHEMA_VERSION = 1
+ALLOWED_POLICY_KEYS = frozenset((
+    'schema_version', 'mode', 'tier', 'lead_agent', 'accounts', 'updated_at'
+))
 KIND = 'onboarding-plan'
 NOTE = ('plan only; nothing was applied, written or launched; provider '
         'calls 0; this does not claim authorization, readiness or acceptance')
@@ -52899,13 +52903,18 @@ def find_project_root():
         node = parent
 
 
-def read_bounded(path, limit):
+def read_bounded(path, limit, nofollow=False, require_single_link=False):
     """Bounded read of a regular file; returns bytes or raises OSError."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if nofollow:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError('not a regular file: ' + path)
+        if require_single_link and st.st_nlink != 1:
+            raise OSError('hardlinked file refused: ' + path)
         if st.st_size > limit:
             raise OSError('file exceeds bound: ' + path)
         chunks = []
@@ -52969,42 +52978,75 @@ def read_agents_metadata(root):
             'error': 'no agents.conf found (no configured tool metadata)'}
 
 
+def _valid_updated_at(value):
+    if type(value) is not str:
+        return False
+    try:
+        val = value.replace('Z', '+00:00') if value.endswith('Z') else value
+        parsed = datetime.datetime.fromisoformat(val)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
 def read_current_policy(root):
     """Read the existing project work-policy state read-only, honestly.
 
-    Missing state means project defaults; unreadable/malformed state is
-    reported as an error and never guessed or repaired here.
+    Missing state means project defaults; unreadable, malformed or unsafe
+    state is reported as an error aligned with the native read boundary
+    and never guessed or repaired here.
     """
     if not root:
         return {'present': False, 'doc': None, 'error': None}
-    path = os.path.join(root, 'coord', 'work-policy.json')
-    if not os.path.exists(path):
+    coord_dir = os.path.join(root, 'coord')
+    path = os.path.join(coord_dir, 'work-policy.json')
+    if os.path.islink(root) or os.path.islink(coord_dir) or os.path.islink(path):
+        return {'present': True, 'doc': None,
+                'error': 'unsafe work-policy.json path (symlink refused)'}
+    if not os.path.lexists(path):
         return {'present': False, 'doc': None, 'error': None}
     try:
-        raw = read_bounded(path, MAX_POLICY_BYTES)
+        raw = read_bounded(path, MAX_POLICY_BYTES, nofollow=True,
+                           require_single_link=True)
         text = raw.decode('utf-8')
         doc = json.loads(text, object_pairs_hook=_unique_object,
                          parse_constant=_reject_constant)
     except (OSError, UnicodeError, ValueError) as exc:
         return {'present': True, 'doc': None,
                 'error': 'unreadable work-policy.json: %s' % exc}
-    if not isinstance(doc, dict) or \
-            type(doc.get('schema_version')) is not int or \
-            doc.get('schema_version') != SCHEMA_VERSION or \
-            not isinstance(doc.get('mode'), str) or \
-            doc.get('mode') not in MODE_TO_PACE or \
-            doc.get('tier') not in TIERS:
+    if not isinstance(doc, dict):
         return {'present': True, 'doc': None,
                 'error': 'work-policy.json does not match schema 1'}
-    lead = doc.get('lead_agent')
-    accounts = doc.get('accounts')
-    if lead is not None and not is_label(lead):
+    unknown = set(doc) - ALLOWED_POLICY_KEYS
+    if unknown:
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json has unknown keys: '
+                + ', '.join(sorted(unknown))}
+    if type(doc.get('schema_version')) is not int or \
+            doc.get('schema_version') != SCHEMA_VERSION:
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json does not match schema 1'}
+    for req in ('mode', 'tier', 'lead_agent', 'accounts'):
+        if req not in doc:
+            return {'present': True, 'doc': None,
+                    'error': 'work-policy.json is missing key: ' + req}
+    if type(doc['mode']) is not str or doc['mode'] not in MODE_TO_PACE or \
+            type(doc['tier']) is not str or doc['tier'] not in TIERS:
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json does not match schema 1'}
+    lead = doc['lead_agent']
+    accounts = doc['accounts']
+    if lead is not None and (type(lead) is not str or not is_label(lead)):
         return {'present': True, 'doc': None,
                 'error': 'work-policy.json has an invalid lead_agent'}
-    if not isinstance(accounts, dict) or not all(
-            is_label(k) and is_label(v) for k, v in accounts.items()):
+    if type(accounts) is not dict or not all(
+            type(k) is str and type(v) is str and is_label(k) and is_label(v)
+            for k, v in accounts.items()):
         return {'present': True, 'doc': None,
                 'error': 'work-policy.json has invalid account mappings'}
+    if 'updated_at' in doc and not _valid_updated_at(doc['updated_at']):
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json has an invalid updated_at'}
     return {'present': True, 'doc': {'mode': doc['mode'], 'tier': doc['tier'],
                                      'lead_agent': lead,
                                      'accounts': dict(accounts)},
@@ -53219,11 +53261,22 @@ def build_plan(answers, context):
 
     # Budgets: real existing account mapping plus explicit declared shared
     # groups only. Never derived from subscription or AI-lab counts.
+    # An already registered lead cannot be remapped without first clearing
+    # its reservation; preserve the reservation and surface the conflict.
     accounts = dict(current_doc['accounts']) if current_doc else {}
+    registered_lead = current_doc['lead_agent'] if current_doc else None
     groups = {}
+    account_conflicts = []
     for name in tools:
         if answers['shared_groups'] and name in answers['shared_groups']:
-            groups[name] = answers['shared_groups'][name]
+            proposed_group = answers['shared_groups'][name]
+            if registered_lead == name and \
+                    accounts.get(name, name) != proposed_group:
+                groups[name] = accounts.get(name)
+                account_conflicts.append(
+                    (name, accounts.get(name), proposed_group))
+            else:
+                groups[name] = proposed_group
         elif name in accounts:
             groups[name] = accounts[name]
         else:
@@ -53231,10 +53284,16 @@ def build_plan(answers, context):
     known = sorted({g for g in groups.values() if g is not None})
     unknown_group = [name for name, g in sorted(groups.items())
                      if g is None]
-    single_budget = (len(known) <= 1 and len(tools) <= 1) or \
-        (len(known) == 1 and not unknown_group)
+    if not tools:
+        single_budget = None
+    else:
+        single_budget = (len(known) <= 1 and len(tools) == 1) or \
+            (len(known) == 1 and not unknown_group)
     workflows = TIER_LIMITS[tier] if tier is not None else None
-    sequential = single_budget and workflows == 1
+    if single_budget is None or workflows is None:
+        sequential = None
+    else:
+        sequential = single_budget and workflows == 1
 
     # Managed-Codex eligibility is separate from capability: an
     # agents.conf line named codex proves neither an installed managed
@@ -53269,8 +53328,12 @@ def build_plan(answers, context):
 
     # Commands use the canonical public paces of this baseline; the
     # stored schema-1 values stay compatibility data, not the proposed
-    # command. A diagnostic plan proposes no setting-changing commands
-    # at all until the existing policy is reconciled.
+    # command. Account mappings must precede lead registration because
+    # `unio account` refuses to remap an already registered lead. An
+    # already registered lead with a conflicting proposed mapping keeps
+    # its reservation and emits no failing or unregister command. A
+    # diagnostic plan proposes no setting-changing commands at all until
+    # the existing policy is reconciled.
     commands = []
     if not policy_error:
         if not inside and tools:
@@ -53281,16 +53344,19 @@ def build_plan(answers, context):
         if tier is not None and (current_doc is None
                                  or current_doc['tier'] != tier):
             commands.append(['unio', 'tier', tier])
+        if answers['shared_groups']:
+            for agent in sorted(answers['shared_groups']):
+                proposed_group = answers['shared_groups'][agent]
+                if registered_lead == agent and \
+                        accounts.get(agent, agent) != proposed_group:
+                    continue
+                if current_doc is None or \
+                        current_doc['accounts'].get(agent) != proposed_group:
+                    commands.append(['unio', 'account', agent,
+                                     proposed_group])
         if lead is not None and (current_doc is None
                                  or current_doc['lead_agent'] != lead):
             commands.append(['unio', 'lead', lead])
-        if answers['shared_groups']:
-            for agent in sorted(answers['shared_groups']):
-                if current_doc is None or \
-                        current_doc['accounts'].get(agent) != \
-                        answers['shared_groups'][agent]:
-                    commands.append(['unio', 'account', agent,
-                                     answers['shared_groups'][agent]])
 
     unknowns = [
         'capacity/allowance per route: Unknown (no quota probe)',
@@ -53302,13 +53368,23 @@ def build_plan(answers, context):
         'requirements may apply',
     ]
     if not tools:
+        unknowns.insert(0, 'budget and sequential handoff: Unknown '
+                        '(no configured or declared routes)')
         unknowns.insert(0, 'tools/routes: Unknown (none declared or '
-                            'configured)')
+                        'configured)')
     if lead is None:
         unknowns.insert(0, 'lead: Unknown (no eligible non-worker-only '
-                            'route)')
+                        'route)')
     if lead_conflict:
         unknowns.insert(0, 'lead: ' + lead_conflict)
+    for agent, cur_group, prop_group in account_conflicts:
+        cur_desc = cur_group if cur_group is not None else (
+            'unmapped (implicit ' + agent + ')')
+        unknowns.insert(0, 'account mapping conflict for registered lead '
+                        + agent + ': proposed group ' + prop_group
+                        + ' differs from current ' + cur_desc
+                        + '; reservation preserved (no automatic unregister '
+                        'or failing account command emitted)')
     if policy_error:
         unknowns.insert(0, 'current work-policy: unresolved (unreadable '
                             'or malformed) — no setting-changing commands '
@@ -53344,6 +53420,16 @@ def build_plan(answers, context):
                        'unreadable/malformed, so the current state stays '
                        'unresolved and no settings commands are proposed; '
                        'reconcile coord/work-policy.json first')
+    if not inside and tools:
+        notes.append(
+            'unio init precondition: run inside a committed git repo clone '
+            '(at least one commit / valid HEAD)')
+    if account_conflicts:
+        notes.append(
+            'registered lead reservation preserved: remapping an already '
+            'registered lead requires an explicit owner decision and clear '
+            'first, so no failing account command or destructive unregister '
+            'was proposed')
     if sequential:
         notes.append(
             'one shared subscription: default is sequential handoff — '
@@ -53535,6 +53621,10 @@ def render_text(plan):
             % (current['mode'], current['public_pace'], current['tier'],
                current['lead'] or 'none',
                json.dumps(current['accounts'], sort_keys=True)))
+    elif plan['project']['inside_project'] and not current['present']:
+        lines.append('current  : no coord/work-policy.json yet (missing '
+                     'policy uses defaults: mode medium/balanced, tier low, '
+                     'lead none, accounts {})')
     elif plan['project']['inside_project']:
         lines.append('current  : unreadable — ' + (current['error']
                                                   or 'unknown state'))
@@ -53574,8 +53664,10 @@ def render_text(plan):
         for name, group in sorted(proposed['budget_groups'].items()))
         or 'Unknown'))
     lines.append('           shared single budget: %s; sequential handoff: %s'
-                 % ('yes' if proposed['single_budget'] else 'no/Unknown',
-                    'yes' if proposed['sequential_handoff'] else 'no'))
+                 % ('Unknown' if proposed['single_budget'] is None
+                    else ('yes' if proposed['single_budget'] else 'no/Unknown'),
+                    'Unknown' if proposed['sequential_handoff'] is None
+                    else ('yes' if proposed['sequential_handoff'] else 'no')))
     lines.append('review   : one independent external reviewer plus the '
                  'lead, per applicable owner/project policy (not '
                  'machine-resolved; stricter may apply)')

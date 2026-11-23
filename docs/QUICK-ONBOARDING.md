@@ -80,13 +80,17 @@ worker-only routes (for example `copilot`, `perplexity`, `*-free` or
 ## What the plan shows
 
 - Current versus proposed workflow: stored mode with its public pace,
-  tier, lead and account mapping, or an honest unreadable/absent
-  current state. An unreadable or malformed existing work-policy is
-  different from an absent one: the plan becomes a read-only diagnostic
-  with unresolved current state and no setting-changing commands until
-  the owner reconciles `coord/work-policy.json`. Strict schema checks
-  (duplicate keys, nonfinite constants, wrong types) match the claimed
-  strictness.
+  tier, lead and account mapping, or an honest absent-policy defaults
+  summary / unreadable diagnostic state. A truly missing
+  `coord/work-policy.json` inside an existing project uses the native
+  defaults (`mode medium/balanced`, `tier low`, `lead none`,
+  `accounts {}`) and is not unreadable. An unreadable, unsafe (symlinked
+  or hardlinked) or malformed existing work-policy is different: the plan
+  becomes a read-only diagnostic with unresolved current state and no
+  setting-changing commands until the owner reconciles
+  `coord/work-policy.json`. Strict schema checks (duplicate keys,
+  nonfinite constants, unknown or missing keys, wrong types, invalid
+  `updated_at`) match the native read boundary.
 - Detected tools, from the existing agents.conf metadata only (agent
   names; project `coord/agents.conf` takes precedence). An existing but
   unreadable project agents.conf is reported as an error and never
@@ -102,8 +106,15 @@ worker-only routes (for example `copilot`, `perplexity`, `*-free` or
   independent workflow per shared provider/account budget, including
   the lead.
 - Exact native commands as argv and safely quoted shell text
-  (`unio init`, `unio mode`, `unio tier`, `unio lead`,
-  `unio account`). Commands use the canonical public paces
+  (`unio init`, `unio mode`, `unio tier`, `unio account`,
+  `unio lead`). `unio account` mappings are listed before `unio lead`
+  registration because the native engine refuses to remap an already
+  registered lead; if a project already has a registered lead whose
+  proposed group differs, the planner preserves its reservation and
+  surfaces the mapping conflict instead of emitting a failing command or
+  a destructive `unio lead none`. When `unio init` is proposed, it
+  requires running inside a committed git repository clone (at least one
+  commit / valid `HEAD`). Commands use the canonical public paces
   (`fast`/`balanced`/`thorough`) of this baseline; the stored schema-1
   values (`yolo`/`medium`/`safe`) remain accepted input aliases and
   compatibility data for older engines, and fresh plans or help never

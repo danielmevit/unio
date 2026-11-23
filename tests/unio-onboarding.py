@@ -875,6 +875,134 @@ class Onboarding(unittest.TestCase):
             encoding='utf-8')
         self.assertIn('onboard', completion)
 
+    # --------------------------------------------------- post-0.5.34 fixes
+
+    def test_v3_contract_exists(self):
+        v3 = ROOT / 'docs' / 'development' / 'contracts' / 'QUICK-ONBOARDING-V3.md'
+        self.assertTrue(v3.is_file(), v3)
+        text = v3.read_text(encoding='utf-8')
+        self.assertIn('QUICK-ONBOARDING-V2.md', text)
+        self.assertIn('unio account', text)
+
+    def test_fresh_shared_budget_command_order_and_native_apply(self):
+        repo = self.case / 'fresh-project' / 'repo'
+        repo.mkdir(parents=True)
+        self.call(['git', 'init', '-q', '-b', 'dev'], cwd=repo)
+        (repo / 'README.md').write_text('hi\n', encoding='utf-8')
+        self.call(['git', 'add', 'README.md'], cwd=repo)
+        self.call(['git', 'commit', '-qm', 'initial'], cwd=repo)
+
+        doc = self.basic(
+            lead='codex',
+            shared_groups={'codex': 'shared', 'claude': 'shared'},
+            tier='low',
+        )
+        plan = self.plan(doc, cwd=repo)
+        argvs = [c['argv'] for c in plan['commands']]
+        self.assertEqual(argvs[0], ['unio', 'init', 'codex', 'claude'])
+        acct_indices = [i for i, a in enumerate(argvs) if a[:2] == ['unio', 'account']]
+        lead_idx = argvs.index(['unio', 'lead', 'codex'])
+        self.assertEqual(len(acct_indices), 2)
+        self.assertTrue(all(i < lead_idx for i in acct_indices), argvs)
+        self.assertIn('committed git repo clone', ' '.join(plan['notes']))
+
+        # Apply the exact listed argv sequence against the disposable native
+        # engine with zero provider calls.
+        for argv in argvs:
+            self.assertEqual(argv[0], 'unio')
+            self.unio(*argv[1:], cwd=repo, code=0)
+        policy = json.loads(self.unio('policy', '--json', cwd=repo).stdout)
+        self.assertEqual(policy['lead_agent'], 'codex')
+        self.assertEqual(policy['accounts'], {'claude': 'shared', 'codex': 'shared'})
+        self.assertEqual(policy['mode'], 'medium')
+        self.assertEqual(policy['tier'], 'low')
+
+    def test_already_registered_lead_mapping_conflict_preserved(self):
+        self.init_project()
+        self.unio('lead', 'codex', cwd=self.repo)
+        doc = self.basic(
+            lead='codex',
+            shared_groups={'codex': 'shared', 'claude': 'shared'},
+        )
+        plan = self.plan(doc, cwd=self.repo)
+        argvs = [c['argv'] for c in plan['commands']]
+        self.assertNotIn(['unio', 'lead', 'none'], argvs)
+        self.assertNotIn(['unio', 'account', 'codex', 'shared'], argvs)
+        self.assertIn(['unio', 'account', 'claude', 'shared'], argvs)
+        self.assertIsNone(plan['proposed']['budget_groups']['codex'])
+        self.assertFalse(plan['proposed']['single_budget'])
+        self.assertTrue(any('account mapping conflict for registered lead codex' in u
+                            for u in plan['unknowns']))
+        self.assertTrue(any('registered lead reservation preserved' in n
+                            for n in plan['notes']))
+        for argv in argvs:
+            self.unio(*argv[1:], cwd=self.repo, code=0)
+        policy = json.loads(self.unio('policy', '--json', cwd=self.repo).stdout)
+        self.assertEqual(policy['lead_agent'], 'codex')
+        self.assertEqual(policy['accounts'], {'claude': 'shared'})
+
+    def test_no_routes_budget_and_sequential_handoff_unknown(self):
+        self.write_conf('')
+        plan = self.plan({'schema_version': 1, 'goal': 'explore'})
+        self.assertIsNone(plan['proposed']['single_budget'])
+        self.assertIsNone(plan['proposed']['sequential_handoff'])
+        self.assertTrue(any('budget and sequential handoff: Unknown' in u
+                            for u in plan['unknowns']))
+        self.assertNotIn('Sequential handoff on one shared subscription',
+                         plan['starter_prompt'])
+        text = self.unio('onboard', '--answers',
+                         self.answers({'schema_version': 1, 'goal': 'explore'})).stdout
+        self.assertIn('shared single budget: Unknown; sequential handoff: Unknown', text)
+
+    def test_missing_policy_in_existing_project_uses_defaults_not_unreadable(self):
+        self.init_project()
+        self.assertFalse((self.coord / 'work-policy.json').exists())
+        doc = {'schema_version': 1, 'goal': 'start'}
+        plan = self.plan(doc, cwd=self.repo)
+        self.assertFalse(plan['diagnostic'])
+        self.assertFalse(plan['current']['present'])
+        self.assertIsNone(plan['current']['error'])
+        text = self.unio('onboard', '--answers', self.answers(doc),
+                         cwd=self.repo).stdout
+        self.assertNotIn('current  : unreadable', text)
+        self.assertIn('missing policy uses defaults', text)
+
+    def test_policy_native_read_boundary_parity(self):
+        self.init_project()
+        policy_path = self.coord / 'work-policy.json'
+        malformed_cases = [
+            json.dumps({'schema_version': 1, 'mode': 'medium', 'tier': 'low',
+                        'accounts': {}}),  # missing lead_agent
+            json.dumps({'schema_version': 1, 'mode': 'medium', 'tier': 'low',
+                        'lead_agent': None, 'accounts': {}, 'extra': 1}),
+            json.dumps({'schema_version': 1, 'mode': 'medium', 'tier': 'low',
+                        'lead_agent': None, 'accounts': {},
+                        'updated_at': '2026-11-23T10:00:00'}),  # no tz
+        ]
+        for text in malformed_cases:
+            policy_path.write_text(text, encoding='utf-8')
+            plan = self.plan({'schema_version': 1, 'goal': 'x'}, cwd=self.repo)
+            self.assertTrue(plan['diagnostic'], text)
+            self.assertEqual(plan['commands'], [], text)
+
+        # Hardlinked policy file refused
+        other = self.case / 'hardlink.json'
+        other.write_text(json.dumps({
+            'schema_version': 1, 'mode': 'medium', 'tier': 'low',
+            'lead_agent': None, 'accounts': {}}), encoding='utf-8')
+        policy_path.unlink()
+        os.link(other, policy_path)
+        plan = self.plan({'schema_version': 1, 'goal': 'x'}, cwd=self.repo)
+        self.assertTrue(plan['diagnostic'])
+        self.assertEqual(plan['commands'], [])
+
+        # Symlinked policy file refused (including broken symlink)
+        policy_path.unlink()
+        policy_path.symlink_to(self.case / 'nonexistent.json')
+        plan = self.plan({'schema_version': 1, 'goal': 'x'}, cwd=self.repo)
+        self.assertTrue(plan['diagnostic'])
+        self.assertEqual(plan['commands'], [])
+
 
 if __name__ == '__main__':
     os.environ.setdefault('PYTHONDONTWRITEBYTECODE', '1')
