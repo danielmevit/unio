@@ -19,7 +19,9 @@ stdio (`--transport owned`). Covers:
    `unknown` terminal turn outcome).
 5. Duplicate identical disposition idempotency (including after a new owner
    starts and crash recovery of interrupted owner unlink) vs differing reason
-   refusal.
+   refusal. The persisted `owner_cleared` field is a precise bool: True
+   (legacy) and False (interrupted) stay valid and behave as saved, while the
+   JSON integers 0 and 1 are refused.
 6. Lost receipt / unacknowledged turn (`outcome_unknown` / `pending` without
    provider_turn_id): `status` and `recover` report exact missing evidence,
    `retire` refuses without inferring exit, and `_refuse_owner_replacement`
@@ -382,36 +384,89 @@ def run_suite(base):
     # Crash recovery: state has retirement while owner.json still points to sid
     ws.stop()
     ws.retire(new_sid, 'cleanly retired')
+    # Owned retirement fixture: a persisted retirement record written straight
+    # into the private control state, exactly like a crash between the
+    # storage operations leaves it.
+    def inject_retirement(ws_, sid_, cleared, reason='crash recovery test'):
+        st_doc = json.loads(ws_.control_state_path(sid_).read_text())
+        st_doc['retirement'] = {
+            'retired_at': '2026-11-23T09:00:00Z',
+            'reason': reason,
+            'disposition': 'retired_proved_inactive',
+            'owner_cleared': cleared,
+            'session_state': 'idle',
+            'generation': 1,
+            'turns_completed': 0,
+            'turns_failed': 0,
+            'requests_recorded': 0,
+            'thread_id': None,
+            'thread_lifecycle': 'deferred',
+            'proof': {
+                'stopped': True, 'owner_matched': True, 'lease_free': True,
+                'core_state': 'idle', 'active_turn': None, 'active_workers': [],
+                'workers_total': 0, 'pending_wakeups': 0,
+            },
+        }
+        codex_suite._write_private(ws_.control_state_path(sid_), st_doc)
+
     # Simulate interrupted crash after saving retirement before unlinking owner
     ws2 = RetirementWorkspace(base)
     sid_crash = ws2.start()['session_id']
     ws2.stop()
-    st_doc = json.loads(ws2.control_state_path(sid_crash).read_text())
-    st_doc['retirement'] = {
-        'retired_at': '2026-11-23T09:00:00Z',
-        'reason': 'crash recovery test',
-        'disposition': 'retired_proved_inactive',
-        'owner_cleared': True,
-        'session_state': 'idle',
-        'generation': 1,
-        'turns_completed': 0,
-        'turns_failed': 0,
-        'requests_recorded': 0,
-        'thread_id': None,
-        'thread_lifecycle': 'deferred',
-        'proof': {
-            'stopped': True, 'owner_matched': True, 'lease_free': True,
-            'core_state': 'idle', 'active_turn': None, 'active_workers': [],
-            'workers_total': 0, 'pending_wakeups': 0,
-        },
-    }
-    codex_suite._write_private(ws2.control_state_path(sid_crash), st_doc)
+    inject_retirement(ws2, sid_crash, True)
     assert ws2.owner_path().exists()
     recovered_ret = ws2.retire(sid_crash, 'crash recovery test')
     assert recovered_ret['already_retired'] is True
     assert not ws2.owner_path().exists()
     print('ok duplicate identical disposition is safe and recovers '
           'interrupted owner unlink', flush=True)
+
+    # 4b. `owner_cleared` must be type bool: the JSON integers 0 and 1 (which
+    #     compare equal to False and True) refuse, while True (legacy) and
+    #     False (interrupted) records stay valid and behave as saved.
+    ws_bool = RetirementWorkspace(base)
+    sid_bool = ws_bool.start()['session_id']
+    ws_bool.stop()
+    for bad_cleared in (0, 1):
+        inject_retirement(ws_bool, sid_bool, bad_cleared,
+                          'owner-clear bool fixture')
+        corrupt_bytes = ws_bool.control_state_path(sid_bool).read_bytes()
+        msg = refuses(['--project', str(ws_bool.root), 'status',
+                       '--session', sid_bool, '--json'])
+        assert 'invalid lead session retirement record' in msg, bad_cleared
+        msg = ws_bool.retire_refuses(sid_bool, 'owner-clear bool fixture')
+        assert 'invalid lead session retirement record' in msg, bad_cleared
+        # A refused record is never rewritten and the owner is kept.
+        assert ws_bool.control_state_path(sid_bool).read_bytes() == corrupt_bytes
+        assert ws_bool.owner_path().exists()
+    # Interrupted (False) record: valid and truthful, and an identical retry
+    # reconciles exactly the still-present owner, as saved.
+    inject_retirement(ws_bool, sid_bool, False, 'owner-clear bool fixture')
+    st_bool = call(['--project', str(ws_bool.root), 'status', '--session',
+                    sid_bool, '--json'])[0]
+    assert st_bool['retired'] is True and st_bool['historical'] is False
+    assert st_bool['retirement']['owner_cleared'] is False
+    ret_bool = ws_bool.retire(sid_bool, 'owner-clear bool fixture')
+    assert ret_bool['already_retired'] is True
+    assert ret_bool['retirement']['owner_cleared'] is True
+    assert not ws_bool.owner_path().exists()
+    # Legacy (True) record with the owner still present: stays readable and an
+    # identical retry clears exactly the old owner, as saved.
+    ws_leg = RetirementWorkspace(base)
+    sid_leg = ws_leg.start()['session_id']
+    ws_leg.stop()
+    inject_retirement(ws_leg, sid_leg, True, 'owner-clear bool fixture')
+    st_leg = call(['--project', str(ws_leg.root), 'status', '--session',
+                   sid_leg, '--json'])[0]
+    assert st_leg['retired'] is True and st_leg['historical'] is False
+    assert st_leg['retirement']['owner_cleared'] is True
+    ret_leg = ws_leg.retire(sid_leg, 'owner-clear bool fixture')
+    assert ret_leg['already_retired'] is True
+    assert ret_leg['retirement']['owner_cleared'] is True
+    assert not ws_leg.owner_path().exists()
+    print('ok owner_cleared is a precise bool: True and False stay valid '
+          '(legacy and interrupted behave as saved), 0 and 1 refuse',
+          flush=True)
 
     # 5. Lost receipt / unacknowledged turn (`outcome_unknown` without provider
     #    turn id): `status` and `recover` report missing evidence, `retire`

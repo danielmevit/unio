@@ -26113,8 +26113,10 @@ def _validate_retirement(ret, doc):
     # `owner_cleared` is True only when the exact workspace owner record was
     # durably removed before the claim was persisted; False marks a recorded
     # retirement whose owner clear is not confirmed (attempt failed, or not
-    # yet reconciled). Legacy records written with True stay readable.
-    if ret.get('owner_cleared') not in (True, False):
+    # yet reconciled). Legacy records written with True stay readable. The
+    # check is a precise type check: JSON integers 0 and 1 compare equal to
+    # False and True but are not type bool and must be refused.
+    if type(ret.get('owner_cleared')) is not bool:
         refuse()
     if ret.get('session_state') not in ('idle', 'terminal'):
         refuse()
