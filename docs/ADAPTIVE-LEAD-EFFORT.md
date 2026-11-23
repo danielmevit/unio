@@ -212,7 +212,11 @@ thread:
 1. It passes normal admission (project STOP refuses), then opens one owned
    process, resumes the exact thread and reads the provider's own turn
    status.
-2. A terminal provider status is recorded (exit 0).
+2. A terminal provider status is recorded (exit 0); when `completed` is
+   recorded, best-effort post-completion waiting-flag cleanup runs under the
+   short control lock (adding a housekeeping warning on contention without
+   failing the reconciled result; `failed` and `interrupted` keep existing
+   behavior).
 3. If the provider still reports the turn in progress, plain `recover`
    changes nothing (exit 6). `recover --interrupt` sends one
    `turn/interrupt` for that exact turn, drains terminal events for
@@ -254,9 +258,13 @@ contradicting activity) is never restored.
   is pending for the next turn only (a newer request replaces an older
   pending one; manual clears it). Both accept only `low` or `xhigh` in
   this first interface; `medium` and `high` refuse.
-- `worker register` records a worker; `worker wait` marks the lead as
-  waiting; `worker terminal` records one terminal event and queues one
-  review wakeup. Duplicate terminal events for the same worker refuse.
+- `worker register` records a worker (clearing any obsolete persisted
+  `waiting` flag when every existing worker is terminal and no wakeup
+  remains, so registration alone without `worker wait` never resurrects a
+  stale wait while genuine active waits and pending wakeups stay intact);
+  `worker wait` marks the lead as waiting; `worker terminal` records one
+  terminal event and queues one review wakeup. Duplicate terminal events
+  for the same worker refuse.
 - `stop` sets STOP. Workers keep running; new turns refuse; there is no
   automatic or manual resume in this slice.
 - `recover` reconciles, and with `--interrupt` interrupts, one proven
