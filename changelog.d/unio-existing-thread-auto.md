@@ -8,30 +8,43 @@ time, guarded connection allowlist, persisted-endpoint transport namespace,
 native-manual precedence anchors, STOP hold, dwell/dedup, CLI shape) — with
 its activation premise REJECTED: the old demonstrated worker wake read
 generic Codex rollout tool output. The new controller never reads rollout
-files, envelopes or model text; worker completion evidence is only the
-exact registered native attempt id in coord/retries/<task>/state.json plus
-its immutable terminal receipt under coord/results/<worker>/<task>.attempts/
-(the validated 0.5.34 startup/wait binding layout, read-only local observed
-state). A matching terminal receipt queues/applies XHIGH before substantive
-continuation; obsolete (superseded-id) receipts are ignored; an attempt
-without receipt and live ownership is interrupted-Unknown and keeps the
-switches pending with an actionable status (the original cap exit and
-evidence are preserved; exit zero is never treated as accepted delivery).
-At an acknowledged idle boundary the controller selects concrete requested
-LOW while waiting and XHIGH for the next substantive turn, through the
-existing guarded thread/settings/update setter with the new `auto` source
-(intent journaled before the RPC; the capacity-bound refusal before any
-settings call is unchanged). While a turn runs the choice is only queued as
-pending (the running turn is never relabelled). STOP means no connection and
-no mutation, never auto-resumed; native manual changes and `auto manual`
-pin/suspend automation; `auto resume` is authority only. Additive attach
-surface: metadata-only read_latest_turn, read-only feature_probe, the `auto`
+files, envelopes or model text; worker evidence binds the 0.5.34 scoped
+ownership (`coord/reports/.owners/<worker>/<task>.own` with `boot_id`,
+shell and provider identity for both foreground and background runs, plus
+nonblocking regular reads of public `.own`/`.pid` when present) to the
+latest native attempt id in `coord/retries/<task>/state.json` and its
+immutable terminal receipt under `coord/results/<worker>/<task>.attempts/`
+(bounded active-attempt tracking independent of old retry directories,
+with FIFO receipt retention and no lexicographic eviction). LOW waiting
+requires a verified currently waiting attempt linked to the attached
+owner and workspace (idle without workers does not lower); stale (wrong
+boot/dead owner), unresolved (missing receipt), ambiguous, malformed
+(nonregular PID file), or over-bound evidence exposes Unknown. A matching
+terminal receipt wakes XHIGH once per watched exact generation before
+substantive continuation; obsolete (superseded-id) receipts are ignored;
+an attempt without receipt and live ownership is interrupted-Unknown and
+keeps the switches pending with an actionable status (the original cap
+exit and evidence are preserved; exit zero is never treated as accepted
+delivery). At an acknowledged idle boundary the controller selects
+concrete requested LOW while waiting and XHIGH for the next substantive
+turn, through the existing guarded thread/settings/update setter with
+the new `auto` source (intent journaled before the RPC; the
+capacity-bound refusal before any settings call is unchanged). While a
+turn runs the choice is only queued as pending (the running turn is never
+relabelled, and no setting is claimed to take effect before its idle
+acknowledgement). STOP means no connection and no mutation, never
+auto-resumed; native manual changes and `auto manual` pin/suspend
+automation; `auto resume` is authority only. Additive attach surface:
+metadata-only read_latest_turn, read-only feature_probe, the `auto`
 journal source. Effective provider effort remains Unknown; no feature flag
 is flipped; no turn/start, thread resume/start/fork, no new thread, no
 extra inference during a wait. Proven by tests/unio-lead-session-auto.py
-(deterministic fake transport, two worker tasks): LOW waiting, exact-attempt
-wake for XHIGH before substantive work, obsolete completion ignored, manual
-override, interrupted Unknown, failed setter (unavailable + uncertain with
-no blind retry), same-thread history, request-mode display, no extra calls.
-Live activation in the owner's real conversation remains a separate lead
+and tests/unio-lead-session-auto-native-events.py (deterministic fake
+transport plus packaged-CLI mock workers): idle without workers, live
+foreground and background owners, 537 prior retries, alternate receipt
+order, reused tasks, restart, wrong boot, missing receipt, nonregular
+PID file, FIFO seen_receipts, exact-attempt wake for XHIGH, obsolete
+completion ignored, manual override, interrupted Unknown, failed setter,
+same-thread history, request-mode display, no extra calls. Live
+activation in the owner's real conversation remains a separate lead
 check after independent review.

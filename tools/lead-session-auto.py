@@ -23,19 +23,25 @@ policy here.
 Worker completion evidence is ONLY the exact registered native attempt
 identity, reusing the validated 0.5.34 startup/wait binding layout as
 READ-ONLY local observed state:
+- ``coord/reports/.owners/<worker>/<task>.own`` — the authoritative
+  scoped ownership record (``schema_version: 1``, ``boot_id``, ``worker``,
+  ``task``, ``shell_pid``/``shell_start``/``shell_sid``, optional
+  ``provider_pid``/``provider_sid``/``provider_start``) written for BOTH
+  foreground and background runs (plus optional public background
+  ``coord/reports/<task>.own`` and ``coord/reports/<task>.pid``, always
+  read nonblockingly as regular private files);
 - ``coord/retries/<task>/state.json`` — the native attempt ledger
-  (``latest: {worker: {id: <32-hex attempt id>, pending, failed}}``); the
-  worker is resolved through the public ownership record
-  ``coord/reports/<task>.own`` (plus its matching pid file
-  ``coord/reports/<task>.pid``) or a single-worker ledger;
+  (``latest: {worker: {id: <32-hex attempt id>, pending, failed}}``),
+  checked for each scoped active or watched attempt (never truncated by
+  scanning hundreds of old task directories);
 - ``coord/results/<worker>/<task>.attempts/<attempt_id>.json`` — the
   immutable per-attempt terminal receipt (``state`` succeeded/failed plus
-  ``exit_code``). A valid receipt for the CURRENT latest attempt id is a
-  matching terminal event; a receipt for a superseded attempt id is obsolete
-  and ignored; a latest attempt without a receipt and without live ownership
-  is interrupted — its outcome stays Unknown (a cap exit is never an
-  invented completion) and keeps the automatic switches pending with an
-  actionable status, never inferred from generic log text. An exit code
+  ``exit_code``). A valid receipt for a watched or current exact attempt
+  id wakes XHIGH once per generation; a receipt for a superseded attempt id
+  is obsolete and ignored; an active attempt without a receipt and without
+  verified live ownership (wrong boot, dead process, nonregular PID file,
+  stale or ambiguous evidence) is Unknown and never triggers LOW waiting
+  or XHIGH wake — never inferred from generic log text. An exit code
   (including 0) is reported as the attempt's exit only — never treated as
   accepted delivery.
 
@@ -126,6 +132,11 @@ SEEN_BOUND = 64
 WORKERS_BOUND = 16
 TASKS_BOUND = 64
 ATTEMPT_FILES_BOUND = 64
+OWNER_LIMIT = 4096
+OWNER_DIRS_BOUND = 4096
+ACTIVE_OWNERS_BOUND = 64
+REPORTS_ENTRIES_BOUND = 20000
+WATCHED_BOUND = 32
 OBSERVER_LOG_BOUND = 64 * 1024
 WAIT_STOP_SECONDS = 2.0
 SPAWN_GRACE_SECONDS = 0.5
@@ -133,8 +144,14 @@ AUTO_STATE_BOUND = 65536
 AJ_ENTRIES_BOUND = 256
 AJ_BYTES_BOUND = 65536
 ATTEMPT_ID = re.compile(r'[0-9a-f]{32}')
+BOOT_ID = re.compile(
+    r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 IDENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 PID_LINE = re.compile(rb'[1-9][0-9]{0,8}\n?')
+OWNER_KEYS = frozenset((
+    'schema_version', 'boot_id', 'worker', 'task', 'shell_pid', 'shell_start',
+    'shell_sid', 'provider_pid', 'provider_sid', 'provider_start'))
+DEAD_STATES = ('Z', 'X', 'x')
 TS_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 
 AUTO_CAUTION = ('request targets only: the requested effort for future '
@@ -262,13 +279,17 @@ def decide(context, facts, quiet_polls, ceiling):
                           'idle boundary'}
     if context['wake']:
         return None   # hold XHIGH while the woken results await the turn
+    if not facts.get('waiting_verified'):
+        context['quiet'] = 0
+        return None
     if context['turn_status'] == 'completed':
         context['quiet'] += 1
         if context['quiet'] >= quiet_polls:
             return low('quiet_wait',
                        'idle and quiet for %d consecutive polls after a '
-                       'known completed turn: positively recognized '
-                       'routine waiting boundary; concrete requested LOW'
+                       'known completed turn with a verified currently '
+                       'waiting attempt linked to this attached owner and '
+                       'workspace: selecting LOW for the next idle apply'
                        % quiet_polls)
     return None
 
@@ -288,7 +309,9 @@ AUTO_SUSPENDED = ('', 'owner', 'native', 'stop', 'journal_full')
 FEATURE_KEYS = frozenset(('state', 'stage', 'observed_at'))
 FEATURE_STATES = ('unknown', 'disabled', 'enabled')
 CONTEXT_KEYS = frozenset(('turn_id', 'turn_status', 'quiet', 'wake',
-                          'seen_receipts', 'obsolete'))
+                          'seen_receipts', 'obsolete', 'watched'))
+LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched',))
+WATCHED_KEYS = frozenset(('task', 'worker', 'attempt_id', 'state', 'woken'))
 CONTEXT_STATUSES = ('', 'inProgress', 'completed', 'failed', 'interrupted')
 DECISION_KEYS = frozenset(('effort', 'signal', 'reason', 'at'))
 HISTORY_ITEM_KEYS = frozenset(('at', 'effort', 'signal', 'ack'))
@@ -376,6 +399,8 @@ def _validate_auto_record(doc):
         except at.Refusal:
             refuse()
     context = doc.get('context')
+    if isinstance(context, dict) and set(context) == LEGACY_CONTEXT_KEYS:
+        context['watched'] = []
     if not isinstance(context, dict) or set(context) != CONTEXT_KEYS:
         refuse()
     if context['turn_status'] not in CONTEXT_STATUSES:
@@ -396,6 +421,24 @@ def _validate_auto_record(doc):
     for item in seen:
         if not isinstance(item, str) or ATTEMPT_ID.fullmatch(item) is None:
             refuse()
+    watched = context.get('watched')
+    if not isinstance(watched, list) or len(watched) > WATCHED_BOUND:
+        refuse()
+    for item in watched:
+        if not isinstance(item, dict) or set(item) != WATCHED_KEYS:
+            refuse()
+        try:
+            _ident(item['task'], 'task')
+            _ident(item['worker'], 'worker')
+        except at.Refusal:
+            refuse()
+        if not isinstance(item['attempt_id'], str) \
+                or ATTEMPT_ID.fullmatch(item['attempt_id']) is None:
+            refuse()
+        if item['state'] not in WORKER_STATES:
+            refuse()
+        if type(item.get('woken')) is not bool:
+            refuse()
     current = doc.get('current')
     if current is not None:
         if not isinstance(current, dict) or set(current) != DECISION_KEYS:
@@ -413,12 +456,15 @@ def _validate_auto_record(doc):
     for item in workers:
         if not isinstance(item, dict) or set(item) != WORKER_KEYS:
             refuse()
-        _ident(item['task'], 'task')
-        _ident(item['worker'], 'worker')
-        if not isinstance(item['attempt_id'], str) \
-                or ATTEMPT_ID.fullmatch(item['attempt_id']) is None:
-            refuse()
         if item['state'] not in WORKER_STATES:
+            refuse()
+        _ident(item['task'], 'task')
+        if item['worker'] != '' or item['state'] in ('running', 'terminal'):
+            _ident(item['worker'], 'worker')
+        if (not isinstance(item['attempt_id'], str)
+                or ((item['attempt_id'] != ''
+                     or item['state'] in ('running', 'terminal'))
+                    and ATTEMPT_ID.fullmatch(item['attempt_id']) is None)):
             refuse()
         if item['exit_code'] is not None and (type(item['exit_code'])
                                               is not int
@@ -641,32 +687,101 @@ def journal_dangling(root, thread_id):
 
 # -- exact native attempt evidence (0.5.34 wait binding, read-only) --------
 
-def _read_json_file(path, bound):
-    """Bounded strict read of one local evidence file; None when absent.
+def _strict_json_loads(data):
+    """Parse UTF-8 JSON strictly, rejecting duplicate keys and non-finite numbers."""
+    def _pairs(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError('duplicate key: ' + str(key))
+            obj[key] = value
+        return obj
 
-    ``_read_owned_file`` reports a vanished file as a generic unsafe-file
-    refusal, so absence is re-checked before trusting that refusal: a
-    missing ledger/receipt is the honest "no evidence yet" answer, while a
-    present but unsafe or oversize file still refuses.
+    def _bad_const(_value):
+        raise ValueError('nonfinite JSON constant')
+
+    text = data.decode('utf-8') if isinstance(data, (bytes, bytearray)) else data
+    return json.loads(text, object_pairs_hook=_pairs, parse_constant=_bad_const)
+
+
+def _read_regular_bytes(path, bound, require_private=True, require_owner=True):
+    """Nonblocking bounded read of one regular singly-linked file."""
+    try:
+        safe = ml.safe_path(path)
+    except ml.Refusal as exc:
+        return ('unsafe', str(exc))
+    try:
+        fd = os.open(safe, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                     | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return ('missing', None)
+    except OSError as exc:
+        return ('unreadable', str(exc))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ('nonregular', 'not a regular file')
+        if st.st_nlink != 1:
+            return ('unsafe', 'hardlinked file')
+        if require_owner and st.st_uid != os.getuid():
+            return ('unsafe', 'foreign owner')
+        if require_private and (st.st_mode & 0o077):
+            return ('unsafe', 'permissions not private')
+        if st.st_size > bound:
+            return ('over_bound', 'file exceeds size bound')
+        chunks = []
+        total = 0
+        while total <= bound:
+            chunk = os.read(fd, bound + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > bound:
+            return ('over_bound', 'file exceeds size bound')
+        return ('ok', b''.join(chunks))
+    except OSError as exc:
+        return ('unreadable', str(exc))
+    finally:
+        os.close(fd)
+
+
+def _read_json_file(path, bound, require_private=True, require_owner=True):
+    """Bounded strict JSON read of one local evidence file.
+
+    Returns (status, value) where status is 'ok', 'missing', 'malformed',
+    'nonregular', 'unsafe', 'unreadable', or 'over_bound'.
     """
-    path = ml.safe_path(path)
-    if not path.exists():
+    status, data = _read_regular_bytes(path, bound,
+                                       require_private=require_private,
+                                       require_owner=require_owner)
+    if status != 'ok':
+        return (status, data)
+    try:
+        return ('ok', _strict_json_loads(data))
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        return ('malformed', str(exc))
+
+
+def _pid_ok(value):
+    return type(value) is int and 1 < value <= 999999999
+
+
+def _tick_ok(value):
+    return type(value) is int and 0 <= value <= 2 ** 63
+
+
+def _current_boot():
+    status, data = _read_regular_bytes(
+        Path('/proc/sys/kernel/random/boot_id'), 128,
+        require_private=False, require_owner=False)
+    if status != 'ok':
         return None
     try:
-        data = ml._read_owned_file(path, bound)
-    except ml.Refusal as exc:
-        if not path.exists():
-            return None
-        raise at.Refusal('local attempt evidence unreadable (%s): %s'
-                         % (path.name, exc)) from exc
-    except OSError as exc:
-        raise at.Refusal('local attempt evidence unreadable (%s): %s'
-                         % (path.name, exc)) from exc
-    try:
-        return json.loads(data)
-    except (ValueError, UnicodeError, RecursionError) as exc:
-        raise at.Refusal('local attempt evidence malformed (%s)'
-                         % path.name) from exc
+        text = data.decode('ascii').strip()
+    except UnicodeError:
+        return None
+    return text if BOOT_ID.fullmatch(text) else None
 
 
 def _attempt_record(latest, worker):
@@ -683,12 +798,12 @@ def _attempt_record(latest, worker):
 
 def _receipt(root, worker, task, attempt_id):
     """The immutable per-attempt terminal receipt, or None/'unproved'."""
-    path = ml.safe_path(root / 'coord' / 'results' / worker
-                        / (task + '.attempts') / (attempt_id + '.json'))
-    doc = _read_json_file(path, AUTO_STATE_BOUND)
-    if doc is None:
+    path = root / 'coord' / 'results' / worker / (task + '.attempts') \
+        / (attempt_id + '.json')
+    status, doc = _read_json_file(path, AUTO_STATE_BOUND, require_private=True)
+    if status == 'missing':
         return None
-    if not isinstance(doc, dict):
+    if status != 'ok' or not isinstance(doc, dict):
         return 'unproved'
     if (type(doc.get('schema_version')) is not int
             or doc['schema_version'] != 1 or doc.get('worker') != worker
@@ -700,159 +815,633 @@ def _receipt(root, worker, task, attempt_id):
     return doc
 
 
-def _proc_stat(pid):
-    """(state, start ticks, session id) from /proc, or None."""
+def _proc_stat_detail(pid):
+    """('ok', (state, start_ticks, sid, uid)) | ('absent', None) | ('unproved', None)."""
+    if not _pid_ok(pid):
+        return ('absent', None)
     try:
-        with open('/proc/%d/stat' % pid, 'rb') as stream:
-            raw = stream.read(4096)
+        fd = os.open('/proc/%d/stat' % pid,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (FileNotFoundError, ProcessLookupError):
+        return ('absent', None)
     except OSError:
-        return None
+        return ('unproved', None)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ('unproved', None)
+        raw = os.read(fd, 4096)
+    except OSError:
+        return ('unproved', None)
+    finally:
+        os.close(fd)
     close = raw.rfind(b')')
     if close < 0:
-        return None
+        return ('unproved', None)
     rest = raw[close + 2:].split()
     if len(rest) < 20:
-        return None
+        return ('unproved', None)
     try:
-        return (rest[0].decode('ascii', 'replace'), int(rest[19]),
-                int(rest[3]))
+        return ('ok', (rest[0].decode('ascii', 'replace'), int(rest[19]),
+                       int(rest[3]), st.st_uid))
     except ValueError:
+        return ('unproved', None)
+
+
+def _proc_stat(pid):
+    """(state, start ticks, session id) from /proc, or None."""
+    status, info = _proc_stat_detail(pid)
+    if status != 'ok':
         return None
+    return info[:3]
 
 
-def _attempt_live(root, task, own):
-    """Stable local identity of a pending attempt's shell: alive, same pid,
-    start ticks, session and uid — the 0.5.34 startup binding, read-only."""
-    pid_path = ml.safe_path(root / 'coord' / 'reports' / (task + '.pid'))
-    try:
-        with open(pid_path, 'rb') as stream:
-            raw = stream.read(32)
-    except OSError:
-        return False
-    if PID_LINE.fullmatch(raw) is None or int(raw) != own['shell_pid']:
-        return False
-    info = _proc_stat(own['shell_pid'])
-    if info is None or info[0] in ('Z', 'X'):
-        return False
-    if info[1] != own['shell_start'] or info[2] != own['shell_sid']:
-        return False
-    try:
-        return os.stat('/proc/%d' % own['shell_pid']).st_uid == os.getuid()
-    except OSError:
-        return False
+def _proc_identity(pid, start, sid):
+    """'live', 'absent', 'reused', or 'unproved' for one recorded process."""
+    if pid is None:
+        return 'absent'
+    status, info = _proc_stat_detail(pid)
+    if status == 'absent':
+        return 'absent'
+    if status != 'ok':
+        return 'unproved'
+    state, proc_start, proc_sid, uid = info
+    if proc_start != start:
+        return 'reused'
+    if state in DEAD_STATES:
+        return 'absent'
+    if uid != os.getuid() or proc_sid != sid:
+        return 'reused'
+    return 'live'
 
 
-def _ownership(root, task):
-    doc = _read_json_file(ml.safe_path(root / 'coord' / 'reports'
-                                         / (task + '.own')),
-                          AUTO_STATE_BOUND)
-    if doc is None:
-        return None
-    if (not isinstance(doc, dict) or doc.get('task') != task
-            or not isinstance(doc.get('worker'), str)
+def _load_owner_record(path, expected_worker=None, expected_task=None):
+    """Read and strictly validate one 0.5.34 ownership record."""
+    status, doc = _read_json_file(path, OWNER_LIMIT, require_private=True)
+    if status != 'ok':
+        return (status, doc)
+    if (not isinstance(doc, dict) or set(doc) != OWNER_KEYS
+            or type(doc.get('schema_version')) is not int
+            or doc['schema_version'] != 1):
+        return ('malformed', 'ownership schema invalid')
+    if not isinstance(doc.get('boot_id'), str) \
+            or BOOT_ID.fullmatch(doc['boot_id']) is None:
+        return ('malformed', 'ownership boot_id invalid')
+    if (not isinstance(doc.get('worker'), str)
             or IDENT.fullmatch(doc['worker']) is None
-            or type(doc.get('shell_pid')) is not int or doc['shell_pid'] <= 0
-            or type(doc.get('shell_start')) is not int
-            or type(doc.get('shell_sid')) is not int):
-        raise at.Refusal('the ownership record for task %s is malformed; '
-                         'the attempt evidence is not trusted' % task)
-    return doc
+            or not isinstance(doc.get('task'), str)
+            or IDENT.fullmatch(doc['task']) is None):
+        return ('malformed', 'ownership worker/task invalid')
+    if expected_worker is not None and doc['worker'] != expected_worker:
+        return ('malformed', 'ownership worker mismatch')
+    if expected_task is not None and doc['task'] != expected_task:
+        return ('malformed', 'ownership task mismatch')
+    if not _pid_ok(doc.get('shell_pid')) or not _pid_ok(doc.get('shell_sid')) \
+            or not _tick_ok(doc.get('shell_start')):
+        return ('malformed', 'ownership shell identity invalid')
+    provider = (doc.get('provider_pid'), doc.get('provider_sid'),
+                doc.get('provider_start'))
+    if provider != (None, None, None):
+        if not (_pid_ok(provider[0]) and provider[0] == provider[1]
+                and _tick_ok(provider[2])
+                and provider[1] != doc['shell_sid']):
+            return ('malformed', 'ownership provider identity invalid')
+    return ('ok', doc)
 
 
-def scan_attempts(root):
-    """Read-only scan of the local native attempt ledgers and receipts.
+def _same_owner(a, b):
+    return all(a[k] == b[k] for k in (
+        'boot_id', 'worker', 'task', 'shell_pid', 'shell_start', 'shell_sid'))
 
-    Returns {'events': [...], 'workers': [...], 'obsolete': int} where
-    events are matching terminal events (valid receipt for the CURRENT
-    latest attempt id), workers is the per-task observed state (running /
-    terminal / unknown / ambiguous / malformed) and obsolete counts valid
-    receipts of superseded attempt ids (always ignored). Nothing is written
-    or signalled; malformed evidence is reported, never repaired.
+
+def _load_retry_state(root, task):
+    path = root / 'coord' / 'retries' / task / 'state.json'
+    status, doc = _read_json_file(path, AUTO_STATE_BOUND,
+                                  require_private=False)
+    if status != 'ok':
+        return (status, doc)
+    if (not isinstance(doc, dict) or type(doc.get('schema_version')) is not int
+            or doc['schema_version'] != 1 or doc.get('task') != task
+            or not isinstance(doc.get('latest'), dict)):
+        return ('malformed', 'retry ledger malformed')
+    return ('ok', doc)
+
+
+def _result_doc_terminal(root, worker, task, attempt_id):
+    """True if the canonical result doc for this exact attempt already ended."""
+    path = root / 'coord' / 'results' / worker / (task + '.json')
+    status, doc = _read_json_file(path, AUTO_STATE_BOUND,
+                                  require_private=False)
+    if status != 'ok' or not isinstance(doc, dict):
+        return False
+    if doc.get('attempt_id') != attempt_id:
+        return False
+    proc = doc.get('process')
+    return isinstance(proc, dict) and proc.get('state') in ('succeeded',
+                                                            'failed')
+
+
+def _verify_live_ownership(root, worker, task, scoped_own, boot):
+    """Verify boot_id, public/pid consistency (nonblocking), and /proc identity.
+
+    Returns (state, reason) where state is 'live', 'unknown', 'ambiguous', or
+    'malformed'. Foreground runs have only scoped ownership; background runs
+    also have matching public .own and .pid files. Any nonregular PID file
+    is rejected without blocking and exposed as malformed/Unknown.
     """
-    result = {'events': [], 'workers': [], 'obsolete': 0}
-    retries = ml.safe_path(root / 'coord' / 'retries')
+    if boot is None:
+        return ('unknown', 'kernel boot id is unavailable')
+    if scoped_own['boot_id'] != boot:
+        return ('unknown', 'ownership boot_id does not match current boot')
+    pub_own_path = root / 'coord' / 'reports' / (task + '.own')
+    pub_status, pub_val = _load_owner_record(pub_own_path, expected_task=task)
+    if pub_status not in ('missing', 'ok'):
+        return ('malformed' if pub_status in ('malformed', 'nonregular',
+                                              'unsafe', 'over_bound')
+                else 'unknown',
+                'public ownership for %s is %s' % (task, pub_status))
+    pid_path = root / 'coord' / 'reports' / (task + '.pid')
+    pid_status, pid_val = _read_regular_bytes(pid_path, 32,
+                                              require_private=True)
+    if pub_status == 'ok':
+        if pub_val['worker'] == worker:
+            if not _same_owner(pub_val, scoped_own):
+                return ('ambiguous',
+                        'public and scoped ownership conflict for %s/%s'
+                        % (worker, task))
+            if pid_status != 'ok':
+                return ('malformed' if pid_status in ('nonregular', 'unsafe',
+                                                      'over_bound')
+                        else 'unknown',
+                        'background pid file for %s is %s' % (task, pid_status))
+            if PID_LINE.fullmatch(pid_val) is None:
+                return ('malformed', 'background pid file for %s malformed' % task)
+            if int(pid_val) != scoped_own['shell_pid']:
+                return ('unknown', 'background pid mismatch for %s' % task)
+    else:
+        if pid_status != 'missing':
+            if pid_status != 'ok':
+                return ('malformed' if pid_status in ('nonregular', 'unsafe',
+                                                      'over_bound')
+                        else 'unknown',
+                        'pid file for %s is %s' % (task, pid_status))
+            if PID_LINE.fullmatch(pid_val) is None:
+                return ('malformed', 'pid file for %s malformed' % task)
+            if int(pid_val) != scoped_own['shell_pid']:
+                return ('unknown',
+                        'pid file for %s has no matching public owner' % task)
+    shell = _proc_identity(scoped_own['shell_pid'], scoped_own['shell_start'],
+                           scoped_own['shell_sid'])
+    provider = (
+        _proc_identity(scoped_own['provider_pid'],
+                       scoped_own['provider_start'],
+                       scoped_own['provider_sid'])
+        if scoped_own['provider_pid'] is not None else 'absent')
+    if 'live' in (shell, provider):
+        return ('live', None)
+    if 'unproved' in (shell, provider):
+        return ('unknown', 'owner process identity unproved for %s/%s'
+                % (worker, task))
+    return ('unknown', 'owner process not live (%s/%s)' % (worker, task))
+
+
+def _count_obsolete_receipts(root, worker, task, current_id):
     try:
-        tasks = sorted(os.listdir(retries))
-    except OSError:
-        return result
-    for task in tasks[:TASKS_BOUND]:
-        if IDENT.fullmatch(task) is None:
-            continue
-        state = _read_json_file(ml.safe_path(retries / task / 'state.json'),
-                                AUTO_STATE_BOUND)
-        if state is None:
-            continue
-        if (not isinstance(state, dict) or state.get('schema_version') != 1
-                or state.get('task') != task
-                or not isinstance(state.get('latest'), dict)):
-            result['workers'].append({'task': task, 'worker': '',
-                                      'attempt_id': '',
-                                      'state': 'malformed',
-                                      'exit_code': None, 'at': _now()})
-            continue
-        latest = state['latest']
-        own = _ownership(root, task)
-        if own is not None:
-            worker = own['worker']
-        elif len(latest) == 1:
-            worker = next(iter(latest))
-        else:
-            result['workers'].append({'task': task, 'worker': '',
-                                      'attempt_id': '',
-                                      'state': 'ambiguous',
-                                      'exit_code': None, 'at': _now()})
-            continue
-        attempt = _attempt_record(latest, worker)
-        if attempt is None:
-            result['workers'].append({'task': task, 'worker': worker,
-                                      'attempt_id': '',
-                                      'state': 'malformed',
-                                      'exit_code': None, 'at': _now()})
-            continue
-        receipt = _receipt(root, worker, task, attempt['id'])
-        if isinstance(receipt, dict):
-            result['events'].append({'task': task, 'worker': worker,
-                                     'attempt_id': attempt['id'],
-                                     'state': receipt['state'],
-                                     'exit_code': receipt['exit_code']})
-            result['workers'].append({'task': task, 'worker': worker,
-                                      'attempt_id': attempt['id'],
-                                      'state': 'terminal',
-                                      'exit_code': receipt['exit_code'],
-                                      'at': _now()})
-        elif attempt['pending'] and own is not None \
-                and _attempt_live(root, task, own):
-            result['workers'].append({'task': task, 'worker': worker,
-                                      'attempt_id': attempt['id'],
-                                      'state': 'running',
-                                      'exit_code': None, 'at': _now()})
-        else:
-            # Interrupted (e.g. a cap exit) or ended without the immutable
-            # receipt: the outcome is Unknown; no wake, no inference from
-            # generic log text.
-            result['workers'].append({'task': task, 'worker': worker,
-                                      'attempt_id': attempt['id'],
-                                      'state': 'unknown',
-                                      'exit_code': None, 'at': _now()})
-        # Obsolete receipts of superseded attempt ids are counted, ignored.
         attempts_dir = ml.safe_path(root / 'coord' / 'results' / worker
                                     / (task + '.attempts'))
+    except ml.Refusal:
+        return 0
+    try:
+        names = sorted(os.listdir(attempts_dir))
+    except OSError:
+        return 0
+    obsolete = 0
+    for name in names[:ATTEMPT_FILES_BOUND]:
+        if not name.endswith('.json'):
+            continue
+        attempt_id = name[:-5]
+        if attempt_id == current_id or ATTEMPT_ID.fullmatch(attempt_id) is None:
+            continue
+        old = _receipt(root, worker, task, attempt_id)
+        if isinstance(old, dict):
+            obsolete += 1
+    return obsolete
+
+
+def _discover_active_controls(root):
+    """Discover active ownership/pid files without scanning old retry dirs.
+
+    Returns (active_pairs, public_owns, public_pids, over_bound, issues).
+    """
+    active_pairs = {}
+    public_owns = {}
+    public_pids = {}
+    over_bound = False
+    issues = []
+
+    reports_dir = root / 'coord' / 'reports'
+    try:
+        reports_safe = ml.safe_path(reports_dir)
+    except ml.Refusal:
+        return active_pairs, public_owns, public_pids, True, [
+            'reports directory path is unsafe (symlink)']
+    if reports_safe.exists():
         try:
-            names = sorted(os.listdir(attempts_dir))
-        except OSError:
-            names = []
-        for name in names[:ATTEMPT_FILES_BOUND]:
-            if not name.endswith('.json'):
-                continue
-            attempt_id = name[:-5]
-            if attempt_id == attempt['id'] \
-                    or ATTEMPT_ID.fullmatch(attempt_id) is None:
-                continue
-            old = _receipt(root, worker, task, attempt_id)
-            if isinstance(old, dict):
-                result['obsolete'] += 1
+            if not stat.S_ISDIR(os.lstat(reports_safe).st_mode):
+                return active_pairs, public_owns, public_pids, True, [
+                    'reports path is not a directory']
+            with os.scandir(reports_safe) as entries:
+                for count, entry in enumerate(entries):
+                    if count >= REPORTS_ENTRIES_BOUND:
+                        over_bound = True
+                        issues.append('reports directory exceeds scan bound')
+                        break
+                    name = entry.name
+                    if name.endswith('.own'):
+                        task = name[:-4]
+                        if IDENT.fullmatch(task) is not None:
+                            public_owns[task] = reports_safe / name
+                            if len(public_owns) > ACTIVE_OWNERS_BOUND:
+                                over_bound = True
+                                issues.append('active public ownership files '
+                                              'exceed bound')
+                                break
+                    elif name.endswith('.pid'):
+                        task = name[:-4]
+                        if IDENT.fullmatch(task) is not None:
+                            public_pids[task] = reports_safe / name
+                            if len(public_pids) > ACTIVE_OWNERS_BOUND:
+                                over_bound = True
+                                issues.append('active pid files exceed bound')
+                                break
+        except OSError as exc:
+            over_bound = True
+            issues.append('reports directory unreadable: %s' % exc)
+
+    owners_root = reports_dir / '.owners'
+    try:
+        owners_safe = ml.safe_path(owners_root)
+    except ml.Refusal:
+        over_bound = True
+        issues.append('scoped ownership directory path is unsafe (symlink)')
+        return active_pairs, public_owns, public_pids, over_bound, issues
+    if owners_safe.exists():
+        try:
+            if not stat.S_ISDIR(os.lstat(owners_safe).st_mode):
+                over_bound = True
+                issues.append('scoped ownership path is not a directory')
+                return active_pairs, public_owns, public_pids, over_bound, issues
+            with os.scandir(owners_safe) as w_entries:
+                for w_count, w_entry in enumerate(w_entries):
+                    if w_count >= OWNER_DIRS_BOUND:
+                        over_bound = True
+                        issues.append('scoped ownership worker directories '
+                                      'exceed bound')
+                        break
+                    worker = w_entry.name
+                    if worker.startswith('.') or IDENT.fullmatch(worker) is None:
+                        continue
+                    try:
+                        if w_entry.is_symlink():
+                            over_bound = True
+                            issues.append('scoped ownership worker path %s is '
+                                          'a symlink' % worker)
+                            continue
+                        if not w_entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        over_bound = True
+                        issues.append('scoped ownership worker dir %s '
+                                      'unreadable' % worker)
+                        continue
+                    w_dir = owners_safe / worker
+                    try:
+                        with os.scandir(w_dir) as t_entries:
+                            for t_entry in t_entries:
+                                name = t_entry.name
+                                if not name.endswith('.own'):
+                                    continue
+                                task = name[:-4]
+                                if IDENT.fullmatch(task) is None:
+                                    continue
+                                active_pairs[(worker, task)] = w_dir / name
+                                if len(active_pairs) > ACTIVE_OWNERS_BOUND:
+                                    over_bound = True
+                                    issues.append('active scoped ownership '
+                                                  'files exceed bound')
+                                    return (active_pairs, public_owns,
+                                            public_pids, over_bound, issues)
+                    except OSError as exc:
+                        over_bound = True
+                        issues.append('scoped ownership dir %s unreadable: %s'
+                                      % (worker, exc))
+        except OSError as exc:
+            over_bound = True
+            issues.append('scoped ownership directory unreadable: %s' % exc)
+
+    return active_pairs, public_owns, public_pids, over_bound, issues
+
+
+def scan_attempts(root, watched=(), seen_receipts=()):
+    """Read-only scan of scoped ownership, watched generations and receipts.
+
+    Discovers active runs from ``coord/reports/.owners/<worker>/<task>.own``
+    (both foreground and background) plus public ``coord/reports/<task>.own``/
+    ``.pid`` and previously watched active attempts — independent of the many
+    old task directories in ``coord/retries/``. Returns::
+
+        {'events': [...], 'workers': [...], 'obsolete': int,
+         'watched': [...], 'active_ids': set(...), 'waiting_verified': bool,
+         'over_bound': bool, 'issues': [...]}
+
+    Nothing is written or signalled; stale, unresolved, ambiguous, malformed
+    or over-bound evidence exposes Unknown and never enables LOW waiting.
+    """
+    result = {
+        'events': [], 'workers': [], 'obsolete': 0, 'watched': [],
+        'active_ids': set(), 'waiting_verified': False, 'over_bound': False,
+        'issues': [],
+    }
+    boot = _current_boot()
+    if boot is None:
+        result['issues'].append('kernel boot_id unavailable')
+    (active_pairs, public_owns, public_pids,
+     over_bound, disc_issues) = _discover_active_controls(root)
+    result['over_bound'] = over_bound
+    result['issues'].extend(disc_issues)
+
+    seen_set = set(seen_receipts or ())
+    watched_map = {}
+    for w in watched or ():
+        watched_map[(w['worker'], w['task'], w['attempt_id'])] = dict(w)
+
+    next_watched = {}
+    emitted_events = set()
+    handled_pairs = set()
+    covered_tasks = set()
+
+    def add_worker(task, worker, attempt_id, state, exit_code=None):
+        result['workers'].append({
+            'task': task, 'worker': worker, 'attempt_id': attempt_id,
+            'state': state, 'exit_code': exit_code, 'at': _now()})
+
+    def add_watched(task, worker, attempt_id, state, woken):
+        key = (worker, task, attempt_id)
+        existing = watched_map.get(key)
+        woken_val = bool(woken or (existing and existing.get('woken'))
+                         or attempt_id in seen_set)
+        next_watched[key] = {
+            'task': task, 'worker': worker, 'attempt_id': attempt_id,
+            'state': state, 'woken': woken_val}
+
+    # 1. Inspect previously watched generations that no longer have a live
+    #    scoped .own (or where the ledger moved on / receipt arrived).
+    for key in sorted(watched_map):
+        w = watched_map[key]
+        worker, task, w_id = w['worker'], w['task'], w['attempt_id']
+        covered_tasks.add(task)
+        receipt = _receipt(root, worker, task, w_id)
+        if receipt == 'unproved':
+            add_worker(task, worker, w_id, 'malformed')
+            result['issues'].append('malformed receipt for %s/%s'
+                                    % (task, w_id[:8]))
+            add_watched(task, worker, w_id, 'malformed', w.get('woken', False))
+            handled_pairs.add((worker, task))
+            continue
+        if isinstance(receipt, dict):
+            if w_id not in seen_set and not w.get('woken'):
+                emitted_events.add(key)
+                result['events'].append({
+                    'task': task, 'worker': worker, 'attempt_id': w_id,
+                    'state': receipt['state'],
+                    'exit_code': receipt['exit_code']})
+            add_worker(task, worker, w_id, 'terminal', receipt['exit_code'])
+            # Keep in watched ONLY while scoped .own still points to this
+            # exact attempt_id; once .own unlinks (or task reuses), retire.
+            still_owns_same = False
+            if (worker, task) in active_pairs:
+                st_status, st_doc = _load_retry_state(root, task)
+                if st_status == 'ok':
+                    att = _attempt_record(st_doc['latest'], worker)
+                    if att is not None and att['id'] == w_id:
+                        still_owns_same = True
+                        result['active_ids'].add(key)
+                        handled_pairs.add((worker, task))
+                        result['obsolete'] += _count_obsolete_receipts(
+                            root, worker, task, w_id)
+            if still_owns_same:
+                add_watched(task, worker, w_id, 'terminal', True)
+            elif w_id not in seen_set and not w.get('woken'):
+                # Held until observe_cycle consumes wake into seen_receipts.
+                add_watched(task, worker, w_id, 'terminal', False)
+            continue
+
+        # No receipt yet for watched w_id.
+        st_status, st_doc = _load_retry_state(root, task)
+        cur_att = (_attempt_record(st_doc['latest'], worker)
+                   if st_status == 'ok' else None)
+        if cur_att is not None and cur_att['id'] != w_id:
+            # Reused task superseded w_id without writing w_id's receipt.
+            add_worker(task, worker, w_id, 'unknown')
+            result['issues'].append(
+                'missing receipt for superseded attempt %s/%s'
+                % (task, w_id[:8]))
+            continue
+        if (worker, task) in active_pairs:
+            # Handled below via active scoped ownership evaluation.
+            continue
+        # Scoped ownership disappeared without an immutable terminal receipt.
+        add_worker(task, worker, w_id, 'unknown')
+        result['issues'].append(
+            'attempt %s/%s ended without immutable terminal receipt'
+            % (task, w_id[:8]))
+        add_watched(task, worker, w_id, 'unknown', False)
+        result['obsolete'] += _count_obsolete_receipts(
+            root, worker, task, w_id)
+
+    def preserve_watched_pair(worker, task):
+        for w_key, w_item in watched_map.items():
+            if w_key[0] == worker and w_key[1] == task and w_key not in next_watched:
+                w_id = w_item['attempt_id']
+                rec = _receipt(root, worker, task, w_id)
+                if isinstance(rec, dict):
+                    if w_id not in seen_set and not w_item.get('woken'):
+                        emitted_events.add(w_key)
+                        result['events'].append({
+                            'task': task, 'worker': worker,
+                            'attempt_id': w_id, 'state': rec['state'],
+                            'exit_code': rec['exit_code']})
+                    add_worker(task, worker, w_id, 'terminal',
+                               rec['exit_code'])
+                    if w_id not in seen_set and not w_item.get('woken'):
+                        add_watched(task, worker, w_id, 'terminal', False)
+                else:
+                    add_worker(task, worker, w_id, 'unknown')
+                    result['issues'].append(
+                        'attempt %s/%s ownership/ledger transient or missing'
+                        % (task, w_id[:8]))
+                    add_watched(task, worker, w_id, 'unknown', False)
+
+    # 2. Inspect currently present scoped ownership records.
+    for (worker, task), scoped_path in sorted(active_pairs.items()):
+        covered_tasks.add(task)
+        if (worker, task) in handled_pairs:
+            continue
+        sc_status, sc_own = _load_owner_record(
+            scoped_path, expected_worker=worker, expected_task=task)
+        if sc_status == 'missing':
+            preserve_watched_pair(worker, task)
+            continue
+        if sc_status != 'ok':
+            state = ('malformed' if sc_status in (
+                'malformed', 'nonregular', 'unsafe', 'over_bound')
+                else 'unknown')
+            add_worker(task, worker, '', state)
+            result['issues'].append('scoped ownership for %s/%s %s'
+                                    % (worker, task, sc_status))
+            preserve_watched_pair(worker, task)
+            continue
+        st_status, st_doc = _load_retry_state(root, task)
+        if st_status != 'ok':
+            state = 'malformed' if st_status == 'malformed' else 'unknown'
+            add_worker(task, worker, '', state)
+            result['issues'].append('retry ledger for %s is %s'
+                                    % (task, st_status))
+            preserve_watched_pair(worker, task)
+            continue
+        latest = st_doc['latest']
+        if worker not in latest:
+            add_worker(task, worker, '', 'unknown')
+            result['issues'].append('worker %s missing from retry ledger %s'
+                                    % (worker, task))
+            preserve_watched_pair(worker, task)
+            continue
+        attempt = _attempt_record(latest, worker)
+        if attempt is None or (attempt['pending'] and attempt['failed']):
+            add_worker(task, worker, '', 'malformed')
+            result['issues'].append('malformed attempt record for %s/%s'
+                                    % (worker, task))
+            preserve_watched_pair(worker, task)
+            continue
+        aid = attempt['id']
+        key = (worker, task, aid)
+        result['active_ids'].add(key)
+        result['obsolete'] += _count_obsolete_receipts(root, worker, task, aid)
+        receipt = _receipt(root, worker, task, aid)
+        if receipt == 'unproved':
+            add_worker(task, worker, aid, 'malformed')
+            result['issues'].append('malformed receipt for %s/%s'
+                                    % (task, aid[:8]))
+            if key in watched_map:
+                add_watched(task, worker, aid, 'malformed',
+                            watched_map[key].get('woken', False))
+            continue
+        if isinstance(receipt, dict):
+            if key not in emitted_events and aid not in seen_set \
+                    and not (watched_map.get(key) or {}).get('woken'):
+                emitted_events.add(key)
+                result['events'].append({
+                    'task': task, 'worker': worker, 'attempt_id': aid,
+                    'state': receipt['state'],
+                    'exit_code': receipt['exit_code']})
+            add_worker(task, worker, aid, 'terminal', receipt['exit_code'])
+            add_watched(task, worker, aid, 'terminal',
+                        aid in seen_set)
+            continue
+        if not attempt['pending']:
+            add_worker(task, worker, aid, 'unknown')
+            result['issues'].append(
+                'attempt %s/%s not pending and missing terminal receipt'
+                % (task, aid[:8]))
+            if key in watched_map:
+                add_watched(task, worker, aid, 'unknown', False)
+            continue
+        live_state, live_reason = _verify_live_ownership(
+            root, worker, task, sc_own, boot)
+        if live_state != 'live':
+            add_worker(task, worker, aid, live_state)
+            if live_reason:
+                result['issues'].append(live_reason)
+            if key in watched_map:
+                add_watched(task, worker, aid, live_state, False)
+            continue
+        # Same-generation re-sample check: ledger must still name this exact
+        # pending attempt after reading ownership, pid and /proc.
+        st2_status, st2_doc = _load_retry_state(root, task)
+        att2 = (_attempt_record(st2_doc['latest'], worker)
+                if st2_status == 'ok' and worker in st2_doc['latest']
+                else None)
+        if att2 is None or att2['id'] != aid or not att2['pending']:
+            add_worker(task, worker, aid, 'unknown')
+            result['issues'].append(
+                'attempt generation changed while binding %s/%s'
+                % (worker, task))
+            preserve_watched_pair(worker, task)
+            continue
+        if _result_doc_terminal(root, worker, task, aid):
+            add_worker(task, worker, aid, 'unknown')
+            result['issues'].append(
+                'result recorded terminal without immutable receipt for %s/%s'
+                % (task, aid[:8]))
+            continue
+        add_worker(task, worker, aid, 'running')
+        add_watched(task, worker, aid, 'running', False)
+
+    # 3. Inspect any orphaned public .own or .pid files not covered above.
+    for task, pub_path in sorted(public_owns.items()):
+        pub_status, pub_val = _load_owner_record(pub_path, expected_task=task)
+        if pub_status != 'ok':
+            if task not in covered_tasks:
+                covered_tasks.add(task)
+                state = ('malformed' if pub_status in (
+                    'malformed', 'nonregular', 'unsafe', 'over_bound')
+                    else 'unknown')
+                add_worker(task, '', '', state)
+                result['issues'].append('public ownership for %s is %s'
+                                        % (task, pub_status))
+            continue
+        worker = pub_val['worker']
+        if (worker, task) not in active_pairs:
+            covered_tasks.add(task)
+            add_worker(task, worker, '', 'unknown')
+            result['issues'].append(
+                'public ownership for %s/%s lacks scoped ownership'
+                % (worker, task))
+
+    for task, pid_path in sorted(public_pids.items()):
+        if task in covered_tasks:
+            continue
+        pid_status, pid_val = _read_regular_bytes(pid_path, 32,
+                                                  require_private=True)
+        if pid_status == 'missing':
+            continue
+        state = ('malformed' if pid_status in (
+            'nonregular', 'unsafe', 'over_bound')
+            or (pid_status == 'ok' and PID_LINE.fullmatch(pid_val) is None)
+            else 'unknown')
+        add_worker(task, '', '', state)
+        result['issues'].append('pid file for %s without live owner (%s)'
+                                % (task, pid_status))
+
+    watched_list = [next_watched[k] for k in sorted(next_watched)]
+    if len(watched_list) > WATCHED_BOUND:
+        result['over_bound'] = True
+        result['issues'].append('watched active attempts exceed bound (%d)'
+                                % WATCHED_BOUND)
+        watched_list = watched_list[:WATCHED_BOUND]
+    result['watched'] = watched_list
+
     if len(result['workers']) > WORKERS_BOUND:
+        result['over_bound'] = True
+        result['issues'].append('observed workers exceed bound (%d)'
+                                % WORKERS_BOUND)
         result['workers'] = result['workers'][:WORKERS_BOUND]
+
+    has_running = any(w['state'] == 'running' for w in result['workers'])
+    has_unverified = any(w['state'] in ('unknown', 'ambiguous', 'malformed')
+                         for w in result['workers'])
+    result['waiting_verified'] = (
+        has_running and not result['over_bound'] and not has_unverified)
     return result
 
 
@@ -1014,7 +1603,7 @@ def probe_feature(conn, thread_id):
 
 def _fresh_context():
     return {'turn_id': '', 'turn_status': '', 'quiet': 0, 'wake': False,
-            'seen_receipts': [], 'obsolete': 0}
+            'seen_receipts': [], 'obsolete': 0, 'watched': []}
 
 
 def _fresh_auto_record(root, thread_id, ceiling, poll_interval, quiet_polls,
@@ -1333,34 +1922,76 @@ def observe_cycle(root, record):
             record['feature'] = {'state': feature['state'],
                                  'stage': feature['stage'],
                                  'observed_at': feature['observed_at']}
-        scan = scan_attempts(root)
+        attached_ok = (
+            attach_record is not None
+            and not attach_record['detached']
+            and attach_record['thread_id'] == thread_id
+            and attach_record['workspace'] == str(root)
+            and record['workspace'] == str(root)
+        )
+        scan = scan_attempts(
+            root,
+            watched=record['context'].get('watched', ()),
+            seen_receipts=record['context'].get('seen_receipts', ()),
+        )
         record['workers'] = scan['workers']
         record['context']['obsolete'] = scan['obsolete']
+        record['context']['watched'] = scan['watched']
         unknowns = [w for w in scan['workers'] if w['state'] == 'unknown']
+        unproved = [w for w in scan['workers']
+                    if w['state'] in ('malformed', 'ambiguous')]
         if unknowns and not record['last_cycle_error']:
-            record['last_cycle_error'] = (
+            record['last_cycle_error'] = at._bounded_utf8(
                 'exact attempt evidence unavailable for %s: the outcome is '
                 'Unknown (interrupted or unrecorded exit) and the automatic '
                 'switches stay pending; no inference from generic log text'
-                % ', '.join('%s/%s' % (w['task'], w['attempt_id'][:8])
-                            for w in unknowns[:3]))
-        seen = set(record['context']['seen_receipts'])
-        new_wake = sorted({event['attempt_id'] for event in scan['events']}
-                          - seen)
+                % ', '.join('%s/%s' % (w['task'], (w['attempt_id'] or '?')[:8])
+                            for w in unknowns[:3]),
+                256)
+        elif (unproved or scan['over_bound'] or scan['issues']) \
+                and not record['last_cycle_error']:
+            detail = '; '.join(scan['issues'][:3]) or 'unproved evidence'
+            record['last_cycle_error'] = at._bounded_utf8(
+                'native attempt evidence Unknown (%s): automatic switches '
+                'stay pending' % detail, 256)
+        seen_list = list(record['context']['seen_receipts'])
+        seen = set(seen_list)
+        new_wake = []
+        for event in scan['events']:
+            aid = event['attempt_id']
+            if aid not in seen and aid not in new_wake:
+                new_wake.append(aid)
         facts = {
             'metadata_ok': reading['status_type'] in ('idle', 'active'),
             'status': reading['status_type'],
             'turn': latest,
             'new_wake': new_wake,
+            'waiting_verified': attached_ok and scan['waiting_verified'],
             'pending_effort': (attach_record['pending']['effort']
                                if attach_record['pending'] else None),
         }
         _maybe_decide(record, facts)
         if new_wake:
-            # The wake was consumed by the policy: never re-woken by the same
-            # exact attempt receipt.
-            record['context']['seen_receipts'] = sorted(
-                seen | set(new_wake))[-SEEN_BOUND:]
+            # The wake was consumed by the policy: append in FIFO chronological
+            # order (never lexicographic eviction) and retire watched entries
+            # whose scoped ownership is already gone.
+            for aid in new_wake:
+                if aid not in seen:
+                    seen_list.append(aid)
+                    seen.add(aid)
+            record['context']['seen_receipts'] = seen_list[-SEEN_BOUND:]
+            wake_set = set(new_wake)
+            active_ids = scan['active_ids']
+            updated_watched = []
+            for item in record['context']['watched']:
+                if item['attempt_id'] in wake_set:
+                    item = dict(item, woken=True)
+                if item['woken'] and (
+                        item['worker'], item['task'],
+                        item['attempt_id']) not in active_ids:
+                    continue
+                updated_watched.append(item)
+            record['context']['watched'] = updated_watched[:WATCHED_BOUND]
         current = record['current']
         applied = None
         if current is not None \
@@ -1435,9 +2066,18 @@ def _read_only_cycle(root, record, attach_record):
         conn.initialize()
         reading = conn.read_loaded_thread(thread_id)
         latest = conn.read_latest_turn(thread_id)
-        scan = scan_attempts(root)
+        scan = scan_attempts(
+            root,
+            watched=record['context'].get('watched', ()),
+            seen_receipts=record['context'].get('seen_receipts', ()),
+        )
         record['workers'] = scan['workers']
         record['context']['obsolete'] = scan['obsolete']
+        record['context']['watched'] = scan['watched']
+        if scan['issues'] and not record['last_cycle_error']:
+            record['last_cycle_error'] = at._bounded_utf8(
+                'native attempt evidence Unknown (%s)'
+                % '; '.join(scan['issues'][:3]), 256)
         if reading['status_type'] in ('idle', 'active') and latest:
             record['context']['turn_id'] = latest['id']
             record['context']['turn_status'] = latest['status']
@@ -1629,9 +2269,9 @@ def cmd_start(root, args):
                                  'stop it first with unio lead-session '
                                  'auto stop' % (thread_id,
                                                 record['observer_pid']))
-            record['stopped_at'] = ''
             record['suspended'] = ''
             record['suspended_reason'] = ''
+        record['stopped_at'] = ''
         record['enabled'] = True
         record['feature'] = {'state': feature['state'],
                              'stage': feature['stage'],

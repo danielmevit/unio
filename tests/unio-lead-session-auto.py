@@ -459,8 +459,9 @@ class Workspace:
     def behavior(self, doc):
         merged = self.behavior_doc()
         merged.update(doc)
-        self.behavior_path.write_text(json.dumps(merged),
-                                      encoding='utf-8')
+        tmp = self.behavior_path.with_name(self.behavior_path.name + '.tmp')
+        tmp.write_text(json.dumps(merged), encoding='utf-8')
+        os.replace(tmp, self.behavior_path)
 
     def turn(self, thread_status, turn_id=None, turn_status='inProgress',
              duration_ms=None):
@@ -489,8 +490,10 @@ class Workspace:
                  'latest': {worker: {'id': attempt_id, 'pending': pending,
                                      'failed': failed}}}
         state_path = directory / 'state.json'
-        state_path.write_text(json.dumps(state) + '\n', encoding='utf-8')
-        os.chmod(state_path, 0o600)
+        tmp = directory / 'state.json.tmp'
+        tmp.write_text(json.dumps(state) + '\n', encoding='utf-8')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, state_path)
 
     def live_child(self):
         proc = subprocess.Popen(['sleep', '300'])
@@ -499,18 +502,52 @@ class Workspace:
         rest = raw[raw.rfind(b')') + 2:].split()
         return proc, proc.pid, int(rest[19]), int(rest[3])
 
-    def write_own(self, task, worker, pid, start, sid):
-        reports = self.root / 'coord' / 'reports'
-        reports.mkdir(parents=True, exist_ok=True)
-        own_path = reports / (task + '.own')
-        own_path.write_text(json.dumps({
-            'task': task, 'worker': worker, 'shell_pid': pid,
-            'shell_start': start, 'shell_sid': sid}) + '\n',
-            encoding='utf-8')
-        os.chmod(own_path, 0o600)
-        pid_path = reports / (task + '.pid')
-        pid_path.write_text('%d\n' % pid, encoding='utf-8')
-        os.chmod(pid_path, 0o600)
+    def write_own(self, task, worker, pid, start, sid, bg=True,
+                  boot_id=None, provider_pid=None, provider_sid=None,
+                  provider_start=None):
+        if boot_id is None:
+            boot_id = au._current_boot()
+        doc = {
+            'schema_version': 1, 'boot_id': boot_id, 'worker': worker,
+            'task': task, 'shell_pid': pid, 'shell_start': start,
+            'shell_sid': sid, 'provider_pid': provider_pid,
+            'provider_sid': provider_sid, 'provider_start': provider_start,
+        }
+        owners_dir = self.root / 'coord' / 'reports' / '.owners'
+        owners_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(owners_dir, 0o700)
+        worker_dir = owners_dir / worker
+        worker_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(worker_dir, 0o700)
+        scoped_path = worker_dir / (task + '.own')
+        scoped_path.write_text(json.dumps(doc) + '\n', encoding='utf-8')
+        os.chmod(scoped_path, 0o600)
+        if bg:
+            reports = self.root / 'coord' / 'reports'
+            own_path = reports / (task + '.own')
+            own_path.write_text(json.dumps(doc) + '\n', encoding='utf-8')
+            os.chmod(own_path, 0o600)
+            pid_path = reports / (task + '.pid')
+            pid_path.write_text('%d\n' % pid, encoding='utf-8')
+            os.chmod(pid_path, 0o600)
+
+    def clear_own(self, task, worker):
+        for path in (
+            self.root / 'coord' / 'reports' / '.owners' / worker / (task + '.own'),
+            self.root / 'coord' / 'reports' / (task + '.own'),
+            self.root / 'coord' / 'reports' / (task + '.pid'),
+        ):
+            if path.exists() or path.is_symlink():
+                path.unlink()
+
+    def dead_identity(self):
+        proc = subprocess.Popen(['true'])
+        with open('/proc/%d/stat' % proc.pid, 'rb') as stream:
+            raw = stream.read(4096)
+        rest = raw[raw.rfind(b')') + 2:].split()
+        pid, start, sid = proc.pid, int(rest[19]), int(rest[3])
+        proc.wait(timeout=5)
+        return pid, start, sid
 
     def write_receipt(self, task, worker, attempt_id, state='succeeded',
                       exit_code=0):
@@ -729,71 +766,83 @@ def scenario_wire(base):
           'underDevelopment)', flush=True)
 
     ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=5000)
-    wait_until(settled_efforts(ws, ['low']), what='LOW applied at the '
-                                               'quiet wait boundary')
-    wait_until(lambda: (ws.auto_record()['current'] or {}).get('signal')
-               == 'quiet_wait', what='quiet_wait decision persisted')
-    attach = ws.attach_record()
-    assert attach['effort']['requested'] == 'low'
-    assert attach['effort']['source'] == 'auto'
-    assert attach['effort']['ack'] == 'acknowledged'
-    record = ws.auto_record()
-    assert record['current']['signal'] == 'quiet_wait'
-    assert record['current']['effort'] == 'low'
-    status = call(ws.auto_argv('status', '--json'))
-    assert status['mode'] == 'automatic'
-    assert status['requested']['effort'] == 'low'
-    assert status['requested']['source'] == 'auto'
-    assert status['requested']['ack'] == 'acknowledged'
-    assert status['pending'] is None
-    assert status['attach_auto_flag'] is True
-    assert status['effective'] == 'Unknown'
-    assert status['native_observed']['effort'] == 'low'
-    print('  ok    positively recognized quiet wait selects concrete '
-          'requested LOW (source auto, acknowledged); the request-mode '
-          'display is correct and the effective effort stays Unknown',
-          flush=True)
+    time.sleep(0.4)
+    assert ws.efforts() == [], ('idle without workers must not select LOW: %r'
+                                % ws.efforts())
+    proc, pid, start, sid = ws.live_child()
+    try:
+        ws.register_task('task-wire', 'worker-w', A1, pending=True)
+        ws.write_own('task-wire', 'worker-w', pid, start, sid, bg=False)
+        wait_until(settled_efforts(ws, ['low']),
+                   what='LOW applied at the verified waiting boundary')
+        wait_until(lambda: (ws.auto_record()['current'] or {}).get('signal')
+                   == 'quiet_wait', what='quiet_wait decision persisted')
+        attach = ws.attach_record()
+        assert attach['effort']['requested'] == 'low'
+        assert attach['effort']['source'] == 'auto'
+        assert attach['effort']['ack'] == 'acknowledged'
+        record = ws.auto_record()
+        assert record['current']['signal'] == 'quiet_wait'
+        assert record['current']['effort'] == 'low'
+        status = call(ws.auto_argv('status', '--json'))
+        assert status['mode'] == 'automatic'
+        assert status['requested']['effort'] == 'low'
+        assert status['requested']['source'] == 'auto'
+        assert status['requested']['ack'] == 'acknowledged'
+        assert status['pending'] is None
+        assert status['attach_auto_flag'] is True
+        assert status['effective'] == 'Unknown'
+        assert status['native_observed']['effort'] == 'low'
+        print('  ok    positively recognized quiet wait (with verified '
+              'scoped owner) selects concrete requested LOW (source auto, '
+              'acknowledged); idle without workers stays unchanged',
+              flush=True)
 
-    time.sleep(0.3)   # let the mutation cycle settle
-    frozen = len(ws.settings_calls())
-    wire0 = len(ws.wire())
-    time.sleep(0.5)
-    assert len(ws.settings_calls()) == frozen, 'no extra settings calls'
-    delta = ws.wire(after=wire0)
-    methods = [rec['method'] for rec in delta if rec.get('event') == 'rpc']
-    assert methods and set(methods) <= {'initialize', 'thread/read',
-                                        'thread/turns/list'}, methods
-    assert len(methods) % 3 == 0 and len(methods) >= 3, methods
-    assert 'thread/settings/update' not in methods
-    assert 'feature/list' not in methods and 'model/list' not in methods
-    print('  ok    no extra calls: settled decisions are never re-sent and '
-          'each steady-state cycle is exactly one bounded read burst '
-          '(%d RPCs, %d cycles)' % (len(methods), len(methods) // 3),
-          flush=True)
+        time.sleep(0.3)   # let the mutation cycle settle
+        frozen = len(ws.settings_calls())
+        wire0 = len(ws.wire())
+        time.sleep(0.5)
+        assert len(ws.settings_calls()) == frozen, 'no extra settings calls'
+        delta = ws.wire(after=wire0)
+        methods = [rec['method'] for rec in delta if rec.get('event') == 'rpc']
+        assert methods and set(methods) <= {'initialize', 'thread/read',
+                                            'thread/turns/list'}, methods
+        assert len(methods) % 3 == 0 and len(methods) >= 3, methods
+        assert 'thread/settings/update' not in methods
+        assert 'feature/list' not in methods and 'model/list' not in methods
+        print('  ok    no extra calls: settled decisions are never re-sent '
+              'and each steady-state cycle is exactly one bounded read burst '
+              '(%d RPCs, %d cycles)' % (len(methods), len(methods) // 3),
+              flush=True)
 
-    intents = [e for e in ws.journal_entries() if e['kind'] == 'intent']
-    results = {e['attempt']: e for e in ws.journal_entries()
-               if e['kind'] == 'result'}
-    assert any(e['source'] == 'auto' and e['requested'] == 'low'
-               for e in intents), intents
-    assert all(e['attempt'] in results for e in intents)
-    assert results[intents[-1]['attempt']]['ack'] == 'acknowledged'
-    print('  ok    the auto-source setter keeps its durable intent-before-'
-          'RPC receipt pair in the unchanged attach journal', flush=True)
+        intents = [e for e in ws.journal_entries() if e['kind'] == 'intent']
+        results = {e['attempt']: e for e in ws.journal_entries()
+                   if e['kind'] == 'result'}
+        assert any(e['source'] == 'auto' and e['requested'] == 'low'
+                   for e in intents), intents
+        assert all(e['attempt'] in results for e in intents)
+        assert results[intents[-1]['attempt']]['ack'] == 'acknowledged'
+        print('  ok    the auto-source setter keeps its durable intent-before-'
+              'RPC receipt pair in the unchanged attach journal', flush=True)
 
-    assert_forbidden_absent(ws)
-    assert_same_thread(ws)
-    assert ws.auto_record()['thread_id'] == THREAD
-    print('  ok    same-thread history: every thread-scoped RPC carries the '
-          'exact attached thread id; no turn/start, no thread resume/start/'
-          'fork, no turn/settings, no feature toggle ever crosses the wire',
-          flush=True)
+        assert_forbidden_absent(ws)
+        assert_same_thread(ws)
+        assert ws.auto_record()['thread_id'] == THREAD
+        print('  ok    same-thread history: every thread-scoped RPC carries '
+              'the exact attached thread id; no turn/start, no thread '
+              'resume/start/fork, no turn/settings, no feature toggle ever '
+              'crosses the wire', flush=True)
 
-    payload = ws.stop_observer()
-    assert payload['auto']['observer']['alive'] is False
-    assert ws.auto_record()['enabled'] is False
-    print('  ok    auto stop signals ONLY the observer process group; the '
-          'attach record stays active', flush=True)
+        payload = ws.stop_observer()
+        assert payload['auto']['observer']['alive'] is False
+        assert ws.auto_record()['enabled'] is False
+        print('  ok    auto stop signals ONLY the observer process group; the '
+              'attach record stays active', flush=True)
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def scenario_wake(base):
@@ -802,14 +851,17 @@ def scenario_wake(base):
           'terminal receipt wakes XHIGH before substantive work, obsolete '
           'completion ignored, active turn queues only', flush=True)
     ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=4000)
-    start_controller(ws)
-    wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
-
     proc, pid, start, sid = ws.live_child()
+    proc2 = None
     try:
         ws.register_task('task-alpha', 'worker-a', A1, pending=True)
         ws.write_own('task-alpha', 'worker-a', pid, start, sid)
+        start_controller(ws)
+        wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
+
+        dpid, dstart, dsid = ws.dead_identity()
         ws.register_task('task-beta', 'worker-b', B1, pending=True)
+        ws.write_own('task-beta', 'worker-b', dpid, dstart, dsid, bg=False)
         wait_until(lambda: {w['task']: w['state']
                              for w in (ws.auto_record()['workers'])}
                    .get('task-alpha') == 'running'
@@ -841,8 +893,10 @@ def scenario_wake(base):
 
         # the EXACT current attempt id of task-alpha reaches a terminal
         # receipt -> XHIGH before any substantive turn starts
+        ws.register_task('task-alpha', 'worker-a', A1, pending=False)
         ws.write_receipt('task-alpha', 'worker-a', A1, state='succeeded',
                          exit_code=0)
+        ws.clear_own('task-alpha', 'worker-a')
         wait_until(settled_efforts(ws, ['low', 'xhigh']),
                    what='exact-attempt wake for XHIGH')
         wait_until(lambda: (ws.auto_record()['current'] or {}).get('signal')
@@ -885,9 +939,17 @@ def scenario_wake(base):
               'pending; the running turn is never relabelled (no setter)',
               flush=True)
 
+        # clear task-beta's dead own and start a verified waiting worker for
+        # the next wait cycle after t2 completes
+        ws.clear_own('task-beta', 'worker-b')
+        proc2, pid2, start2, sid2 = ws.live_child()
+        ws.register_task('task-delta', 'worker-d', A2, pending=True)
+        ws.write_own('task-delta', 'worker-d', pid2, start2, sid2, bg=False)
+
         # the turn completes: the pending choice is consumed at the idle
         # boundary (already the acknowledged requested level -> settled,
-        # queue cleared, no extra call), then the quiet wait lowers to LOW
+        # queue cleared, no extra call), then the verified quiet wait lowers
+        # to LOW
         ws.turn('idle', turn_id='t2', turn_status='completed',
                 duration_ms=9000)
         wait_until(lambda: ws.attach_record()['pending'] is None,
@@ -906,12 +968,14 @@ def scenario_wake(base):
         assert_same_thread(ws)
         print('  ok    same thread retained across the whole lifecycle; the '
               'queued choice is consumed at the idle boundary and the next '
-              'quiet wait selects LOW again', flush=True)
+              'verified quiet wait selects LOW again', flush=True)
     finally:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        for p in (proc, proc2):
+            if p is not None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
     ws.stop_observer()
 
 
@@ -920,45 +984,54 @@ def scenario_manual(base):
     print('manual override: owner pin suspends automation, resume is '
           'authority only, stop', flush=True)
     ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=3000)
-    start_controller(ws)
-    wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
+    proc, pid, start, sid = ws.live_child()
+    try:
+        ws.register_task('task-manual', 'worker-m', A1, pending=True)
+        ws.write_own('task-manual', 'worker-m', pid, start, sid, bg=False)
+        start_controller(ws)
+        wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
 
-    payload = ws.auto_call('manual', '--effort', 'xhigh',
-                           '--reason', 'owner choice')
-    assert payload['requested']['effort'] == 'xhigh'
-    assert payload['requested']['source'] == 'manual'
-    attach = ws.attach_record()
-    assert attach['owner_pin']['effort'] == 'xhigh'
-    assert attach['auto'] is False
-    record = ws.auto_record()
-    assert record['suspended'] == 'owner'
-    status = call(ws.auto_argv('status', '--json'))
-    assert status['mode'] == 'suspended (owner)'
-    assert status['owner_pin']['effort'] == 'xhigh'
-    print('  ok    auto manual --effort applies the concrete owner level '
-          '(source manual) and pins automation off', flush=True)
+        payload = ws.auto_call('manual', '--effort', 'xhigh',
+                               '--reason', 'owner choice')
+        assert payload['requested']['effort'] == 'xhigh'
+        assert payload['requested']['source'] == 'manual'
+        attach = ws.attach_record()
+        assert attach['owner_pin']['effort'] == 'xhigh'
+        assert attach['auto'] is False
+        record = ws.auto_record()
+        assert record['suspended'] == 'owner'
+        status = call(ws.auto_argv('status', '--json'))
+        assert status['mode'] == 'suspended (owner)'
+        assert status['owner_pin']['effort'] == 'xhigh'
+        print('  ok    auto manual --effort applies the concrete owner level '
+              '(source manual) and pins automation off', flush=True)
 
-    frozen = len(ws.settings_calls())
-    time.sleep(0.6)
-    assert len(ws.settings_calls()) == frozen, 'no automatic mutation while ' \
-                                              'suspended'
-    print('  ok    while suspended the observer keeps observing read-only '
-          'and performs NO mutation', flush=True)
+        frozen = len(ws.settings_calls())
+        time.sleep(0.6)
+        assert len(ws.settings_calls()) == frozen, 'no automatic mutation ' \
+                                                  'while suspended'
+        print('  ok    while suspended the observer keeps observing read-only '
+              'and performs NO mutation', flush=True)
 
-    payload = ws.auto_call('resume')
-    assert payload['resolutions'] == 1
-    record = ws.auto_record()
-    assert record['suspended'] == ''
-    status = call(ws.auto_argv('status', '--json'))
-    assert status['mode'] == 'automatic'
-    print('  ok    auto resume restores authority (mode automatic) and never '
-          'claims retroactive delivery', flush=True)
+        payload = ws.auto_call('resume')
+        assert payload['resolutions'] == 1
+        record = ws.auto_record()
+        assert record['suspended'] == ''
+        status = call(ws.auto_argv('status', '--json'))
+        assert status['mode'] == 'automatic'
+        print('  ok    auto resume restores authority (mode automatic) and '
+              'never claims retroactive delivery', flush=True)
 
-    payload = ws.stop_observer()
-    assert payload['auto']['observer']['alive'] is False
-    assert ws.auto_record()['enabled'] is False
-    assert_forbidden_absent(ws)
-    assert_same_thread(ws)
+        payload = ws.stop_observer()
+        assert payload['auto']['observer']['alive'] is False
+        assert ws.auto_record()['enabled'] is False
+        assert_forbidden_absent(ws)
+        assert_same_thread(ws)
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def scenario_stop(base):
@@ -966,52 +1039,58 @@ def scenario_stop(base):
     print('STOP: no connection and no mutation while active; never '
           'auto-resumed', flush=True)
     ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=3000)
-    start_controller(ws)
-    wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
-
-    ws.set_stop(True)
-    wait_until(lambda: (call(ws.auto_argv('status', '--json'))['auto']
-                        ['suspended'] == 'stop'),
-               what='the observer records the STOP hold')
-    wire0 = len(ws.wire())
-    settings0 = len(ws.settings_calls())
-    time.sleep(0.8)
-    assert len(ws.wire()) == wire0, 'the observer makes NO connection while ' \
-                                   'STOP is active'
-    assert len(ws.settings_calls()) == settings0
-    status = call(ws.auto_argv('status', '--json'))
-    assert status['stop_active'] is True
-    assert status['auto']['suspended'] == 'stop'
-    print('  ok    while STOP is active the observer stays alive but makes '
-          'no connection and no call at all', flush=True)
-
-    ws.set_stop(False)
-    wait_until(lambda: 'never auto-resumed' in
-               (ws.auto_record()['suspended_reason'] or ''),
-               what='the STOP-lift note is recorded')
-    wire0 = len(ws.wire())
-    time.sleep(0.8)
-    assert len(ws.settings_calls()) == settings0, 'STOP never auto-resumes'
-    assert len(ws.wire()) == wire0, 'mutations stay paused (no connection) ' \
-                                   'until the explicit resume'
-    print('  ok    after STOP lifts the mutations stay paused until the '
-          'explicit owner resume (never auto-resumed)', flush=True)
-
-    proc, pid, start, sid = ws.live_child()
+    proc_w, pid_w, start_w, sid_w = ws.live_child()
+    proc = None
     try:
+        ws.register_task('task-stopwait', 'worker-s', B1, pending=True)
+        ws.write_own('task-stopwait', 'worker-s', pid_w, start_w, sid_w,
+                     bg=False)
+        start_controller(ws)
+        wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
+
+        ws.set_stop(True)
+        wait_until(lambda: (call(ws.auto_argv('status', '--json'))['auto']
+                            ['suspended'] == 'stop'),
+                   what='the observer records the STOP hold')
+        wire0 = len(ws.wire())
+        settings0 = len(ws.settings_calls())
+        time.sleep(0.8)
+        assert len(ws.wire()) == wire0, 'the observer makes NO connection ' \
+                                        'while STOP is active'
+        assert len(ws.settings_calls()) == settings0
+        status = call(ws.auto_argv('status', '--json'))
+        assert status['stop_active'] is True
+        assert status['auto']['suspended'] == 'stop'
+        print('  ok    while STOP is active the observer stays alive but makes '
+              'no connection and no call at all', flush=True)
+
+        ws.set_stop(False)
+        wait_until(lambda: 'never auto-resumed' in
+                   (ws.auto_record()['suspended_reason'] or ''),
+                   what='the STOP-lift note is recorded')
+        wire0 = len(ws.wire())
+        time.sleep(0.8)
+        assert len(ws.settings_calls()) == settings0, 'STOP never auto-resumes'
+        assert len(ws.wire()) == wire0, 'mutations stay paused (no ' \
+                                        'connection) until the explicit resume'
+        print('  ok    after STOP lifts the mutations stay paused until the '
+              'explicit owner resume (never auto-resumed)', flush=True)
+
         ws.auto_call('resume')
-        ws.register_task('task-alpha', 'worker-a', A1, pending=True)
-        ws.write_own('task-alpha', 'worker-a', pid, start, sid)
-        ws.write_receipt('task-alpha', 'worker-a', A1, exit_code=0)
+        ws.register_task('task-stopwait', 'worker-s', B1, pending=False)
+        ws.write_receipt('task-stopwait', 'worker-s', B1, exit_code=0)
+        ws.clear_own('task-stopwait', 'worker-s')
         wait_until(settled_efforts(ws, ['low', 'xhigh']),
                    what='mutations resume after the explicit resume')
         print('  ok    after the explicit resume the exact-attempt wake '
               'applies XHIGH again', flush=True)
     finally:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        for p in (proc_w, proc):
+            if p is not None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
     ws.stop_observer()
     assert_forbidden_absent(ws)
     assert_same_thread(ws)
@@ -1023,35 +1102,39 @@ def scenario_failed_setter(base):
           'as uncertain, no blind retry, resume is authority only', flush=True)
     ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=3000)
     ws.behavior({'settings': 'reject'})
-    start_controller(ws)
-    wait_until(lambda: len(ws.settings_calls()) == 1
-               and ws.attach_record()['effort']['ack'] == 'unavailable',
-               what='the rejected LOW attempt is recorded')
-    attach = ws.attach_record()
-    assert attach['effort']['requested'] == 'low'
-    assert attach['effort']['source'] == 'auto'
-    assert attach['effort']['ack'] == 'unavailable'
-    entries = ws.journal_entries()
-    results = [e for e in entries if e['kind'] == 'result']
-    assert results and results[-1]['ack'] == 'unavailable'
-    assert results[-1]['error']
-    time.sleep(0.5)
-    assert len(ws.settings_calls()) == 1, 'no blind retry of the rejected ' \
-                                          'target'
-    status = call(ws.auto_argv('status', '--json'))
-    assert status['requested']['ack'] == 'unavailable'
-    print('  ok    a typed provider rejection is recorded as unavailable '
-          'with its durable receipt; the same target is never retried',
-          flush=True)
-
-    # a NEW target (the wake) is a new operation: send it, then let the RPC
-    # time out -> uncertain (interrupted) acknowledgement
-    ws.behavior({'settings': 'silence'})
-    proc, pid, start, sid = ws.live_child()
+    proc_w, pid_w, start_w, sid_w = ws.live_child()
+    proc = None
     try:
-        ws.register_task('task-alpha', 'worker-a', A1, pending=True)
-        ws.write_own('task-alpha', 'worker-a', pid, start, sid)
-        ws.write_receipt('task-alpha', 'worker-a', A1, exit_code=0)
+        ws.register_task('task-failset', 'worker-f', B1, pending=True)
+        ws.write_own('task-failset', 'worker-f', pid_w, start_w, sid_w,
+                     bg=False)
+        start_controller(ws)
+        wait_until(lambda: len(ws.settings_calls()) == 1
+                   and ws.attach_record()['effort']['ack'] == 'unavailable',
+                   what='the rejected LOW attempt is recorded')
+        attach = ws.attach_record()
+        assert attach['effort']['requested'] == 'low'
+        assert attach['effort']['source'] == 'auto'
+        assert attach['effort']['ack'] == 'unavailable'
+        entries = ws.journal_entries()
+        results = [e for e in entries if e['kind'] == 'result']
+        assert results and results[-1]['ack'] == 'unavailable'
+        assert results[-1]['error']
+        time.sleep(0.5)
+        assert len(ws.settings_calls()) == 1, 'no blind retry of the ' \
+                                              'rejected target'
+        status = call(ws.auto_argv('status', '--json'))
+        assert status['requested']['ack'] == 'unavailable'
+        print('  ok    a typed provider rejection is recorded as unavailable '
+              'with its durable receipt; the same target is never retried',
+              flush=True)
+
+        # a NEW target (the wake) is a new operation: send it, then let the
+        # RPC time out -> uncertain (interrupted) acknowledgement
+        ws.behavior({'settings': 'silence'})
+        ws.register_task('task-failset', 'worker-f', B1, pending=False)
+        ws.write_receipt('task-failset', 'worker-f', B1, exit_code=0)
+        ws.clear_own('task-failset', 'worker-f')
         wait_until(lambda: len(ws.settings_calls()) == 2
                    and ws.attach_record()['effort']['requested'] == 'xhigh',
                    timeout=30.0, what='the XHIGH attempt is sent')
@@ -1086,7 +1169,7 @@ def scenario_failed_setter(base):
         entries = ws.journal_entries()
         results = {e['attempt']: e for e in entries if e['kind'] == 'result'}
         assert results[2]['ack'] == 'uncertain', 'the original uncertain ' \
-                                                'receipt is preserved'
+                                                 'receipt is preserved'
         assert results[3]['ack'] == 'acknowledged'
         resolutions = [e for e in entries
                        if e['kind'] == 'owner-resolution']
@@ -1098,10 +1181,12 @@ def scenario_failed_setter(base):
               '(the cap exit and evidence are preserved) and allows a NEW '
               'attempt, which is then acknowledged', flush=True)
     finally:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        for p in (proc_w, proc):
+            if p is not None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
     ws.stop_observer()
     assert_forbidden_absent(ws)
     assert_same_thread(ws)
@@ -1117,48 +1202,66 @@ def scenario_interrupted(base):
     time.sleep(0.4)
     assert ws.settings_calls() == [], 'no turn and no wake: zero calls'
 
-    ws.register_task('task-gamma', 'worker-g', G1, pending=True)
-    wait_until(lambda: any(w['task'] == 'task-gamma'
-                           and w['state'] == 'unknown'
-                           for w in ws.auto_record()['workers']),
-               what='the interrupted attempt is observed as unknown')
-    record = ws.auto_record()
-    gamma = [w for w in record['workers'] if w['task'] == 'task-gamma']
-    assert gamma and gamma[0]['state'] == 'unknown'
-    assert gamma[0]['attempt_id'] == G1
-    assert ws.settings_calls() == [], 'an interrupted attempt never wakes'
-    status = call(ws.auto_argv('status', '--json'))
-    assert 'Unknown' in (status['last_cycle_error'] or '')
-    assert 'stay pending' in status['last_cycle_error']
-    print('  ok    an attempt without a terminal receipt and without live '
-          'ownership is interrupted-Unknown: no wake, switches stay pending, '
-          'actionable status - no inference from generic log text',
-          flush=True)
+    proc, pid, start, sid = ws.live_child()
+    try:
+        ws.register_task('task-gamma', 'worker-g', G1, pending=True)
+        ws.write_own('task-gamma', 'worker-g', pid, start, sid, bg=False)
+        wait_until(lambda: any(w['task'] == 'task-gamma'
+                               and w['state'] == 'running'
+                               for w in ws.auto_record()['workers']),
+                   what='task-gamma observed live before interruption')
+        proc.kill()
+        proc.wait(timeout=5)
+        ws.clear_own('task-gamma', 'worker-g')
+        wait_until(lambda: any(w['task'] == 'task-gamma'
+                               and w['state'] == 'unknown'
+                               for w in ws.auto_record()['workers']),
+                   what='the interrupted attempt is observed as unknown')
+        record = ws.auto_record()
+        gamma = [w for w in record['workers'] if w['task'] == 'task-gamma']
+        assert gamma and gamma[0]['state'] == 'unknown'
+        assert gamma[0]['attempt_id'] == G1
+        assert ws.settings_calls() == [], 'an interrupted attempt never wakes'
+        status = call(ws.auto_argv('status', '--json'))
+        assert 'Unknown' in (status['last_cycle_error'] or '')
+        assert 'stay pending' in status['last_cycle_error']
+        print('  ok    an attempt without a terminal receipt and without live '
+              'ownership is interrupted-Unknown: no wake, switches stay '
+              'pending, actionable status - no inference from generic log text',
+              flush=True)
 
-    ws.write_receipt('task-gamma', 'worker-g', GHOST1, exit_code=0)
-    wait_until(lambda: ws.auto_record()['context']['obsolete'] >= 1,
-               what='the ghost receipt is counted obsolete')
-    time.sleep(0.4)
-    assert ws.settings_calls() == []
-    print('  ok    a receipt for a non-current attempt id is obsolete and '
-          'ignored', flush=True)
+        ws.write_receipt('task-gamma', 'worker-g', GHOST1, exit_code=0)
+        wait_until(lambda: ws.auto_record()['context']['obsolete'] >= 1,
+                   what='the ghost receipt is counted obsolete')
+        time.sleep(0.4)
+        assert ws.settings_calls() == []
+        print('  ok    a receipt for a non-current attempt id is obsolete and '
+              'ignored', flush=True)
 
-    ws.write_receipt('task-gamma', 'worker-g', G1, state='failed',
-                     exit_code=2)
-    wait_until(settled_efforts(ws, ['xhigh']),
-               what='the exact current attempt wakes even on a failed exit')
-    wait_until(lambda: any(w['task'] == 'task-gamma' and w['state'] == 'terminal'
-                           and w['exit_code'] == 2
-                           for w in ws.auto_record()['workers']),
-               what='the terminal attempt exit is reported')
-    status = call(ws.auto_argv('status', '--json'))
-    gamma = [w for w in status['workers'] if w['task'] == 'task-gamma']
-    assert gamma[0]['state'] == 'terminal' and gamma[0]['exit_code'] == 2
-    assert status['requested']['effort'] == 'xhigh'
-    assert status['requested']['source'] == 'auto'
-    print('  ok    the EXACT current attempt id wakes XHIGH (a terminal '
-          'event, not a delivery claim; the failed exit is reported)',
-          flush=True)
+        ws.register_task('task-gamma', 'worker-g', G1, pending=False)
+        ws.write_receipt('task-gamma', 'worker-g', G1, state='failed',
+                         exit_code=2)
+        wait_until(settled_efforts(ws, ['xhigh']),
+                   what='the exact current attempt wakes even on a failed exit')
+        wait_until(lambda: any(w['task'] == 'task-gamma'
+                               and w['state'] == 'terminal'
+                               and w['exit_code'] == 2
+                               for w in ws.auto_record()['workers']),
+                   what='the terminal attempt exit is reported')
+        status = call(ws.auto_argv('status', '--json'))
+        gamma = [w for w in status['workers'] if w['task'] == 'task-gamma']
+        assert gamma[0]['state'] == 'terminal' and gamma[0]['exit_code'] == 2
+        assert status['requested']['effort'] == 'xhigh'
+        assert status['requested']['source'] == 'auto'
+        print('  ok    the EXACT current attempt id wakes XHIGH (a terminal '
+              'event, not a delivery claim; the failed exit is reported)',
+              flush=True)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
     ws.stop_observer()
     assert_forbidden_absent(ws)
     assert_same_thread(ws)
@@ -1169,27 +1272,36 @@ def scenario_native_manual(base):
     print('native manual change suspends automation and is never '
           'overwritten', flush=True)
     ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=3000)
-    start_controller(ws)
-    wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
-    # the owner changes the effort natively (TUI): the fake now reads high
-    ws.behavior({'read_effort': 'high'})
-    wait_until(lambda: ws.auto_record()['suspended'] == 'native',
-               what='native manual change suspends automation')
-    attach = ws.attach_record()
-    assert attach['auto'] is False
-    assert attach['native']['effort'] == 'high'
-    frozen = len(ws.settings_calls())
-    time.sleep(0.6)
-    assert len(ws.settings_calls()) == frozen, 'the native value is never ' \
-                                              'overwritten'
-    status = call(ws.auto_argv('status', '--json'))
-    assert status['mode'] == 'suspended (native)'
-    print('  ok    a fresh native reading outside the anchors suspends '
-          'automation and no setter overwrites the owner\'s value',
-          flush=True)
-    ws.stop_observer()
-    assert_forbidden_absent(ws)
-    assert_same_thread(ws)
+    proc, pid, start, sid = ws.live_child()
+    try:
+        ws.register_task('task-native', 'worker-n', A1, pending=True)
+        ws.write_own('task-native', 'worker-n', pid, start, sid, bg=False)
+        start_controller(ws)
+        wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
+        # the owner changes the effort natively (TUI): the fake now reads high
+        ws.behavior({'read_effort': 'high'})
+        wait_until(lambda: ws.auto_record()['suspended'] == 'native',
+                   what='native manual change suspends automation')
+        attach = ws.attach_record()
+        assert attach['auto'] is False
+        assert attach['native']['effort'] == 'high'
+        frozen = len(ws.settings_calls())
+        time.sleep(0.6)
+        assert len(ws.settings_calls()) == frozen, 'the native value is never ' \
+                                                  'overwritten'
+        status = call(ws.auto_argv('status', '--json'))
+        assert status['mode'] == 'suspended (native)'
+        print('  ok    a fresh native reading outside the anchors suspends '
+              'automation and no setter overwrites the owner\'s value',
+              flush=True)
+        ws.stop_observer()
+        assert_forbidden_absent(ws)
+        assert_same_thread(ws)
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def main():

@@ -620,29 +620,38 @@ guarded setter `thread/settings/update (threadId, effort)` with the new
 source name `auto`, journaled intent-before-RPC through the unchanged
 attach attempt journal (the capacity-bound refusal before any settings
 call is preserved). At an idle boundary a safe decision is applied
-concretely: LOW while waiting (a positively recognized quiet wait after
-a known completed turn) and XHIGH for the next substantive turn. While a
-turn runs, the choice is only QUEUED as the attach record's pending
-choice — the running turn is never relabelled — and consumed at the next
-idle boundary. Identical decisions and settled (requested, ack) pairs are
-never re-sent (a dwell bounds mutating attempts), so a quiet observer
-costs exactly one bounded read burst per cycle and no extra calls.
+concretely: LOW only while waiting on a verified currently waiting
+attempt linked to this explicitly attached owner and current workspace
+(after a known completed turn and sustained quiet idle polls — idle
+without workers never lowers to LOW), and XHIGH for the next substantive
+turn. While a turn runs, the choice is only QUEUED as the attach record's
+pending choice — the running turn is never relabelled, and no setting is
+claimed to take effect before its actual idle acknowledgement — and
+consumed at the next idle boundary. Identical decisions and settled
+(requested, ack) pairs are never re-sent (a dwell bounds mutating
+attempts), so a quiet observer costs exactly one bounded read burst per
+cycle and no extra calls.
 
-Exact activity evidence (no model text ever sets policy): worker
-completion is read ONLY from the exact registered native attempt ids —
-`coord/retries/<task>/state.json` (worker resolved via
-`coord/reports/<task>.own` plus its pid file, or a single-worker ledger)
-and the immutable per-attempt terminal receipt
-`coord/results/<worker>/<task>.attempts/<id>.json` — reusing the validated
-0.5.34 startup/wait binding layout as read-only local observed state. A
-receipt for the CURRENT latest attempt id wakes XHIGH before substantive
-continuation; a receipt for a superseded id is obsolete and ignored; an
-attempt without a receipt and without live ownership is interrupted —
-outcome Unknown (a cap exit is never an invented completion), the
-switches stay pending with an actionable status, and nothing is inferred
-from generic log text. An attempt's exit code (including 0) is reported
-only as its exit, never treated as accepted delivery. Rollout files,
-envelopes, tool output and model text are NEVER read by the controller.
+Exact activity evidence (no model text ever sets policy): active runs
+are discovered from the validated 0.5.34 scoped ownership records
+`coord/reports/.owners/<worker>/<task>.own` (written for BOTH foreground
+and background runs, carrying `schema_version`, `boot_id`, shell and
+optional provider identity) plus public background
+`coord/reports/<task>.own`/`.pid` when present (always read via
+nonblocking regular file reads), bound with same-generation verification
+to `coord/retries/<task>/state.json` and tracked in a bounded watched-attempt
+lifecycle independent of historical task directories in `coord/retries/`.
+An immutable per-attempt terminal receipt
+`coord/results/<worker>/<task>.attempts/<id>.json` wakes XHIGH once per
+watched exact generation before substantive continuation (seen receipts
+use chronological FIFO retention, never lexicographic eviction); a
+receipt for a superseded id is obsolete and ignored; stale (wrong boot
+or dead owner), unresolved (missing receipt), ambiguous, malformed
+(such as a nonregular PID file), or over-bound evidence exposes Unknown
+with switches pending — never inferred from generic log text. An attempt's
+exit code (including 0) is reported only as its exit, never treated as
+accepted delivery. Rollout files, envelopes, tool output and model text
+are NEVER read by the controller.
 
 Permissions and boundaries: the observer may only use the guarded
 connection allowlist (metadata reads plus the single future-turns
@@ -667,14 +676,19 @@ log; 0700/0600, identity-bound to the exact thread id and workspace).
 The 0.5.33 attach records, their journal and all existing readers are
 unchanged.
 
-Test limits: the suite (`tests/unio-lead-session-auto.py`) drives the real
-CLI against a deterministic fake `codex app-server proxy` and fake local
-attempt ledgers (two worker tasks); it never edits the owner's real Codex
-thread, sends a model turn, flips feature flags or changes live settings
-in a real session, and makes no provider, account or model call. Actual
-live activation in the owner's real conversation is a SEPARATE lead check
-after independent review. Broader mobile/dashboard/desktop ownership and
-the Rust supervisor pilot stay separate.
+Test limits: the suites (`tests/unio-lead-session-auto.py` and
+`tests/unio-lead-session-auto-native-events.py`) drive the real CLI and
+packaged `unio` runtime (`unio-install.sh`) against a deterministic fake
+`codex app-server proxy`, mocked workers, and real/hand-built 0.5.34
+ownership and receipt layouts (foreground and background owners, idle
+without workers, 537 prior retries, alternate receipt order, reused
+tasks, restart, wrong boot, missing receipt, nonregular PID file, FIFO
+receipt tracking); they never edit the owner's real Codex thread, send a
+model turn, flip feature flags or change live settings in a real session,
+and make no provider, account or model call. Actual live activation in
+the owner's real conversation is a SEPARATE lead check after independent
+review. Broader mobile/dashboard/desktop ownership and the Rust
+supervisor pilot stay separate.
 
 ## Upgrading and rolling back
 
@@ -718,4 +732,5 @@ the Rust supervisor pilot stay separate.
 - Tests: `tests/unio-lead-effort.py`, `tests/unio-lead-session.py`,
   `tests/unio-lead-session-codex.py`, `tests/unio-lead-session-policy.py`,
   `tests/unio-lead-session-attach.py`, `tests/unio-lead-session-auto.py`,
+  `tests/unio-lead-session-auto-native-events.py`,
   `tests/unio-managed-lead.py`, `tests/unio-managed-lead-codex.py`.
