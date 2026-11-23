@@ -487,6 +487,7 @@ def run_suite(base):
     ws.owner_path().unlink()
     assert 'no current workspace owner' in ws.retire_refuses(sid, 'no owner')
     ws.owner_path().write_bytes(owner_bytes)
+    os.chmod(ws.owner_path(), 0o600)
     # Corrupt <sid>.json
     state_bytes = ws.control_state_path(sid).read_bytes()
     codex_suite._write_private(ws.control_state_path(sid), {'bad': 1})
@@ -528,6 +529,87 @@ def run_suite(base):
     ws._sid = None
     assert ws.start()['session_id'] != sid
     print('ok STOP stays intact during retire and blocks subsequent start',
+          flush=True)
+
+    # 9. Held unwritable (chmod 0400) lease refuses retire without mutating
+    #    owner.json or recording retirement.
+    ws = RetirementWorkspace(base)
+    sid = ws.start()['session_id']
+    ws.stop()
+    locks_dir = ws.root / 'coord' / '.locks'
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    lease_path = locks_dir / 'lead-session.lock'
+    holder = subprocess.Popen(
+        [sys.executable, '-c',
+         'import fcntl,os,sys\n'
+         'fd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)\n'
+         'fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n'
+         'os.chmod(sys.argv[1],0o400)\n'
+         'print("locked",flush=True)\n'
+         'sys.stdin.read()\n', str(lease_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == 'locked'
+        st_held = ws.status()
+        assert st_held['inactivity']['retirable'] is False
+        msg = ws.retire_refuses(sid, 'held unwritable lease')
+        assert 'lease' in msg
+        assert ws.owner_path().exists()
+        assert json.loads(ws.owner_path().read_text())['session_id'] == sid
+        assert json.loads(ws.control_state_path(sid).read_text()).get(
+            'retirement') is None
+    finally:
+        holder.stdin.close()
+        holder.wait(timeout=20)
+        if lease_path.exists():
+            os.chmod(lease_path, 0o600)
+    ret_after = ws.retire(sid, 'held unwritable lease')
+    assert ret_after['retired'] is True
+    assert not ws.owner_path().exists()
+    print('ok unwritable held lease refuses retire and preserves owner/state',
+          flush=True)
+
+    # 10. Missing lease lock file: retire creates and exclusively locks the
+    #     native lease for the entire transaction, blocking concurrent
+    #     admit_lead admission.
+    ws = RetirementWorkspace(base)
+    sid = ws.start()['session_id']
+    ws.stop()
+    lease_path = ws.root / 'coord' / '.locks' / 'lead-session.lock'
+    if lease_path.exists():
+        lease_path.unlink()
+    admit_blocked = []
+    orig_owner_guard = cli._owner_guard
+
+    @contextlib.contextmanager
+    def _racing_owner_guard(root):
+        with orig_owner_guard(root):
+            proc = subprocess.run(
+                [sys.executable, '-c',
+                 'import importlib.util,sys\n'
+                 'spec=importlib.util.spec_from_file_location("lp",sys.argv[1])\n'
+                 'lp=importlib.util.module_from_spec(spec)\n'
+                 'spec.loader.exec_module(lp)\n'
+                 'try:\n'
+                 '    lp.admit_lead(sys.argv[2])\n'
+                 'except lp.Refusal as exc:\n'
+                 '    print("REFUSED:" + str(exc))\n'
+                 '    sys.exit(42)\n',
+                 str(SOURCE / 'tools' / 'lead-session-policy.py'),
+                 str(ws.root)],
+                capture_output=True, text=True, check=False)
+            admit_blocked.append((proc.returncode, proc.stdout.strip()))
+            yield
+
+    cli._owner_guard = _racing_owner_guard
+    try:
+        ret_race = ws.retire(sid, 'missing lease race check')
+    finally:
+        cli._owner_guard = orig_owner_guard
+    assert ret_race['retired'] is True
+    assert admit_blocked and admit_blocked[0][0] == 42
+    assert 'active owned lead session already running' in admit_blocked[0][1]
+    print('ok missing lease closes admission race with native flock',
           flush=True)
 
 

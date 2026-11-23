@@ -26348,32 +26348,64 @@ def _inspect_lease(root):
 
 @contextlib.contextmanager
 def _lease_guard(root):
-    """Fail-closed non-blocking check/guard on coord/.locks/lead-session.lock.
+    """Fail-closed non-blocking exclusive guard on coord/.locks/lead-session.lock.
 
-    Reuses the exact owned lease lock without creating directories when absent
-    and without signalling any process.
+    Acquires and holds the exact native owned lease lock for the entire
+    retirement transaction (creating coord/.locks/lead-session.lock when absent
+    so concurrent admission cannot race) without signalling any process.
     """
     locks_dir = Path(root) / 'coord' / '.locks'
     lease_path = locks_dir / 'lead-session.lock'
-    if not os.path.lexists(lease_path):
-        if os.path.lexists(locks_dir):
-            ml.safe_path(locks_dir)
-        yield
-        return
-    ml.safe_path(lease_path)
+    ml.safe_path(locks_dir)
     try:
-        st = os.lstat(lease_path)
+        os.makedirs(locks_dir, mode=0o700, exist_ok=True)
     except OSError as exc:
         raise Refusal('unsafe lead lease lock path') from exc
-    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
-            or st.st_uid != os.getuid() or st.st_size > 4096):
-        raise Refusal('unsafe lead lease lock file')
+    ml.safe_path(locks_dir)
+    if os.path.islink(locks_dir) or not locks_dir.is_dir():
+        raise Refusal('unsafe lead lease lock path')
+    ml.safe_path(lease_path)
     try:
-        with lp.lead_session_guard(root):
+        fd = os.open(
+            lease_path,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+    except OSError as exc:
+        raise Refusal('cannot acquire lead lease lock: %s' % exc) from exc
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.getuid() or st.st_size > 4096):
+            raise Refusal('unsafe lead lease lock file')
+        try:
+            path_st = os.lstat(lease_path)
+        except OSError as exc:
+            raise Refusal('unsafe lead lease lock path') from exc
+        if path_st.st_ino != st.st_ino or path_st.st_dev != st.st_dev:
+            raise Refusal('unsafe lead lease lock file')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Refusal('local managed lead process lease is active '
+                          '(coord/.locks/lead-session.lock held)') from exc
+        except OSError as exc:
+            raise Refusal('cannot lock lead lease: %s' % exc) from exc
+        try:
+            try:
+                path_st = os.lstat(lease_path)
+            except OSError as exc:
+                raise Refusal('unsafe lead lease lock path') from exc
+            if path_st.st_ino != st.st_ino or path_st.st_dev != st.st_dev:
+                raise Refusal('unsafe lead lease lock file')
             yield
-    except lp.Refusal as exc:
-        raise Refusal('local managed lead process lease is active '
-                      '(coord/.locks/lead-session.lock held): %s' % exc) from exc
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
 
 
 def _require_not_retired(state):
