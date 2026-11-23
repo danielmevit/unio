@@ -135,11 +135,21 @@ Enforced by this component:
   connector; an attached record stores only requested efforts, native
   observations, acknowledgements and timestamps.
 
-Not claimed (follow-ups remain open): no continuous manual-change
-monitoring while no command is connected; no per-turn phase
-classification or worker watching (control happens only on explicit
-``attach phase`` signals); no turn, item or history delivery; the
-owner's manual TUI turns are not Unio-admitted turns.
+Not claimed by THIS connector (the separate optional automatic controller
+``tools/lead-session-auto.py``, contract 0534-AUTOMATIC-LEAD-EFFORT, adds the
+owner-opt-in background observer that reuses the transport and store below;
+it never reads rollout/model text — its worker evidence is the exact
+registered native attempt ids and immutable per-attempt receipts of the
+0.5.34 run-time layout, read as local observed state only): no continuous
+manual-change monitoring while no command is connected; no per-turn phase
+classification from model output (control happens only on explicit
+``attach phase`` signals or the opt-in 0534 controller); no turn, item or
+history delivery; the owner's manual TUI turns are not Unio-admitted turns.
+The additive 0534 surface of this module is exactly: the metadata-only
+``read_latest_turn`` and read-only ``feature_probe`` transport operations and
+the ``auto`` request source name — no existing control, record, journal or
+receipt semantics (including the capacity-bound refusal before any settings
+call) changed.
 """
 import base64
 import contextlib
@@ -602,6 +612,100 @@ class AttachConnection:
         return {'status_type': status_type, 'reasoning_effort': effort,
                 'model': model}
 
+    def read_latest_turn(self, thread_id):
+        """The newest turn's METADATA only (contract 0534 evidence path).
+
+        ``thread/turns/list`` with ``limit 1``, ``sortDirection desc`` and
+        ``itemsView notLoaded`` returns exactly the newest turn with NO
+        item payloads, so the running/completed turn's exact id is
+        discovered with zero history items and zero model calls. The
+        acknowledgement must carry only bounded metadata; an ``items``
+        payload or an oversize turn page refuses (history is never
+        absorbed here). Rollout/model text is NEVER read by this
+        connector: the automatic controller classifies nothing from
+        model output.
+        """
+        _bounded(thread_id, cx.ID_BOUND, 'thread id')
+        reply = self.rpc('thread/turns/list',
+                         {'threadId': thread_id, 'limit': 1,
+                          'sortDirection': 'desc',
+                          'itemsView': 'notLoaded'})
+        data = reply.get('data') if isinstance(reply, dict) else None
+        if not isinstance(data, list) or len(data) > 1:
+            raise Refusal('thread/turns/list acknowledgement missing or '
+                          'malformed')
+        if not data:
+            return None
+        turn = data[0]
+        if not isinstance(turn, dict):
+            raise Refusal('thread/turns/list returned an invalid turn')
+        turn_id = turn.get('id')
+        status = turn.get('status')
+        try:
+            _bounded(turn_id, cx.ID_BOUND, 'turn id')
+            _bounded(status, 32, 'turn status')
+        except Refusal as exc:
+            raise Refusal('thread/turns/list returned an invalid turn '
+                          'record') from exc
+        items = turn.get('items')
+        if items not in (None, []):
+            raise Refusal('thread/turns/list returned items despite '
+                          'itemsView notLoaded; refusing to absorb history')
+
+        def _ms(name):
+            value = turn.get(name)
+            if value is None:
+                return None
+            if type(value) is not int or value < 0 or value > 10 ** 15:
+                raise Refusal('thread/turns/list returned an invalid '
+                              'turn %s' % name)
+            return value
+
+        return {'id': turn_id, 'status': status,
+                'started_at': _ms('startedAt'),
+                'completed_at': _ms('completedAt'),
+                'duration_ms': _ms('durationMs')}
+
+    def feature_probe(self, thread_id=None):
+        """READ-ONLY authoritative probe of a daemon feature entry.
+
+        ``feature/list`` in the server scope (no params) and in the thread
+        scope (``threadId``) reports e.g. the daemon's
+        ``step_model_switching`` entry (observed 2026-11-17: stage
+        underDevelopment, enabled false in both scopes at codex-cli
+        0.169.0). Nothing is enabled or toggled here: this is a metadata
+        read for honest capability reporting; the process-wide runtime
+        toggle (``experimentalFeature/enablement/set``) is NEVER called by
+        this connector. An absent, malformed or rejected probe returns
+        ``unknown`` — the capability is determined from live evidence at
+        the update boundary, never guessed.
+        """
+        params = {} if thread_id is None else {'threadId': thread_id}
+        reply = self.rpc('feature/list', params)
+        features = reply.get('features') if isinstance(reply, dict) else None
+        scope = 'server' if thread_id is None else 'thread'
+        if not isinstance(features, list):
+            return {'scope': scope, 'state': 'unknown', 'stage': None,
+                    'observed_at': _now()}
+        for entry in features:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get('name') != 'step_model_switching':
+                continue
+            enabled = entry.get('enabled')
+            stage = entry.get('stage')
+            if not isinstance(enabled, bool) or not isinstance(stage, str):
+                break
+            try:
+                _bounded(stage, 64, 'feature stage')
+            except Refusal:
+                break
+            return {'scope': scope,
+                    'state': 'enabled' if enabled else 'disabled',
+                    'stage': stage, 'observed_at': _now()}
+        return {'scope': scope, 'state': 'unknown', 'stage': None,
+                'observed_at': _now()}
+
     def read_model_efforts(self, model):
         """Advertised reasoning efforts for the thread's model (read-only)."""
         _bounded(model, 128, 'model')
@@ -697,7 +801,12 @@ NATIVE_KEYS = frozenset(('effort', 'updated_at'))
 PENDING_KEYS = frozenset(('effort', 'reason', 'updated_at'))
 ACKS = ('acknowledged', 'unavailable', 'uncertain',
         'acknowledged-by-owner')
-SOURCES = ('attach', 'phase', 'manual')
+# Contract 0534-AUTOMATIC-LEAD-EFFORT: the opt-in automatic controller
+# issues its future-thread settings updates through the SAME one-path guarded
+# setter and the SAME journal as the explicit phase signals, under its own
+# source name. Old records and receipts with the original three sources stay
+# valid and are never rewritten.
+SOURCES = ('attach', 'phase', 'manual', 'auto')
 STATE_BOUND = 65536
 
 # -- bounded attempt journal (crash-aware per-attempt receipts) ---------

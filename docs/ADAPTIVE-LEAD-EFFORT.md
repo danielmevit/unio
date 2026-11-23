@@ -571,12 +571,110 @@ update is `uncertain` and is never retried blindly. A proxy EOF is
 diagnosed by its ACTUAL stage: an exit before the websocket handshake
 completed means the transport is unreachable, a close after the
 completed handshake means the daemon connection dropped mid-RPC — the
-stage is never misreported. Full hands-free
-per-turn phase classification and worker watching remain follow-ups;
-the explicit cooperating-lead phase signal is the automation of this
-slice. Attach state is strictly additive under
+stage is never misreported. The opt-in 0534 automatic controller (below)
+adds hands-free effort switching driven by exact worker-attempt events;
+full per-turn classification from model output remains deliberately
+absent (no model text ever sets policy), and broader mobile/dashboard/
+desktop ownership and the Rust pilot stay separate follow-ups. Attach state is strictly additive under
 `coord/lead-session-attach/` (0700, records and attempt journal 0600)
 and never rewrites the owned session state under `coord/lead-effort/`.
+
+## Automatic effort on the existing thread (0534, experimental)
+
+`unio lead-session auto ...` is the OPTIONAL automatic controller on top of
+the 0.5.33 attach connector. It is not a new alias for the manual phase
+commands: once the owner has enabled it at an IDLE exact-session boundary
+of the SAME already-attached native thread, it observes the native
+lifecycle without per-turn lead commands and drives the REQUESTED effort
+low/xhigh of that one thread.
+
+- `auto start --thread-id ID` is the explicit owner opt-in. It reuses the
+  existing attach record (or creates one at an idle boundary with ZERO
+  settings calls; the thread must be loaded and idle — a running turn
+  refuses the start and is never touched) and spawns ONE observer child
+  in its own process group, recording its PID with the kernel process
+  start time. Admission (STOP, off holds, lead registration, group
+  capacity, the owned lease) runs before the child is spawned.
+- `auto status` is local-only (zero connections): it shows the mode
+  (`automatic` / `suspended (owner|native|stop)`), the concrete current
+  REQUESTED effort with its source and acknowledgement, the queued
+  pending choice, the native observed anchor, the exact worker-attempt
+  evidence, the feature probe and `effective: Unknown` — the native
+  current/pending/requested/acknowledged fields are retained and shown
+  separately.
+- `auto stop` signals ONLY the controller's own observer process group;
+  the shared daemon, the owner TUI, workers and the attach record are
+  never touched. `auto manual [--effort low|xhigh]` suspends automatic
+  mutations (with `--effort` it applies one concrete owner level through
+  the 0.5.33 owner manual override and pins automation off).
+  `auto resume` is owner AUTHORITY only — it never claims retroactive
+  delivery of an earlier Unknown attempt.
+
+Execution lifecycle: each poll cycle is one bounded burst — the
+observer's own `codex app-server proxy` child, `initialize`, one
+metadata-only `thread/read (includeTurns false)`, one metadata-only
+`thread/turns/list (limit 1, desc, itemsView notLoaded)`, a cached
+read-only `feature/list` probe, a read-only scan of the local attempt
+evidence, and at most ONE mutation. The mutation is always the existing
+guarded setter `thread/settings/update (threadId, effort)` with the new
+source name `auto`, journaled intent-before-RPC through the unchanged
+attach attempt journal (the capacity-bound refusal before any settings
+call is preserved). At an idle boundary a safe decision is applied
+concretely: LOW while waiting (a positively recognized quiet wait after
+a known completed turn) and XHIGH for the next substantive turn. While a
+turn runs, the choice is only QUEUED as the attach record's pending
+choice — the running turn is never relabelled — and consumed at the next
+idle boundary. Identical decisions and settled (requested, ack) pairs are
+never re-sent (a dwell bounds mutating attempts), so a quiet observer
+costs exactly one bounded read burst per cycle and no extra calls.
+
+Exact activity evidence (no model text ever sets policy): worker
+completion is read ONLY from the exact registered native attempt ids —
+`coord/retries/<task>/state.json` (worker resolved via
+`coord/reports/<task>.own` plus its pid file, or a single-worker ledger)
+and the immutable per-attempt terminal receipt
+`coord/results/<worker>/<task>.attempts/<id>.json` — reusing the validated
+0.5.34 startup/wait binding layout as read-only local observed state. A
+receipt for the CURRENT latest attempt id wakes XHIGH before substantive
+continuation; a receipt for a superseded id is obsolete and ignored; an
+attempt without a receipt and without live ownership is interrupted —
+outcome Unknown (a cap exit is never an invented completion), the
+switches stay pending with an actionable status, and nothing is inferred
+from generic log text. An attempt's exit code (including 0) is reported
+only as its exit, never treated as accepted delivery. Rollout files,
+envelopes, tool output and model text are NEVER read by the controller.
+
+Permissions and boundaries: the observer may only use the guarded
+connection allowlist (metadata reads plus the single future-turns
+settings update); `turn/start`, `turn/steer`, `turn/interrupt`,
+`thread/resume`, `thread/start`, `thread/fork`, any rollout read and any
+feature toggle (`experimentalFeature/enablement/set`) are unreachable.
+Same-thread retention: every thread-scoped RPC carries the exact attached
+thread id; the controller never adopts a newly loaded or forked
+session. While project STOP is active the observer makes NO connection
+and NO mutation at all, and when STOP lifts, mutations stay paused until
+the explicit `auto resume` (STOP never auto-resumes). Native manual
+changes suspend automation on a fresh reading outside the
+acknowledged/observed anchors and are never overwritten. The effective
+provider effort remains Unknown everywhere; `step_model_switching` is
+only probed read-only (observed underDevelopment/disabled) and reported
+honestly. Uncertain or dangling setter attempts keep their receipts, are
+never blindly retried, and block until the owner resolves them.
+
+State is strictly additive under `coord/lead-session-attach/`
+(`auto-<hash>.json`, `auto-attempts-<hash>.jsonl`, a bounded observer
+log; 0700/0600, identity-bound to the exact thread id and workspace).
+The 0.5.33 attach records, their journal and all existing readers are
+unchanged.
+
+Test limits: the suite (`tests/unio-lead-session-auto.py`) drives the real
+CLI against a deterministic fake `codex app-server proxy` and fake local
+attempt ledgers (two worker tasks); it never edits the owner's real Codex
+thread, sends a model turn, flips feature flags or changes live settings
+in a real session, and makes no provider, account or model call. Actual
+live activation in the owner's real conversation is a SEPARATE lead check
+after independent review. Broader mobile/dashboard/desktop ownership and
+the Rust supervisor pilot stay separate.
 
 ## Upgrading and rolling back
 
@@ -611,8 +709,13 @@ and never rewrites the owned session state under `coord/lead-effort/`.
 - `tools/lead-session-attach.py` — existing-session attach connector:
   the websocket-over-proxy shared-daemon transport, the strictly
   additive attach record store with the append-only attempt journal,
-  and the inspect/attach/phase/manual/auto/status/detach controls.
+  the inspect/attach/phase/manual/auto/status/detach controls, and the
+  additive 0534 metadata operations (`read_latest_turn`,
+  `feature_probe`, the `auto` journal source).
+- `tools/lead-session-auto.py` — the optional 0534 automatic effort
+  controller for the same attached thread (owner-opt-in observer,
+  exact-attempt worker evidence, guarded setter, manual/STOP precedence).
 - Tests: `tests/unio-lead-effort.py`, `tests/unio-lead-session.py`,
   `tests/unio-lead-session-codex.py`, `tests/unio-lead-session-policy.py`,
-  `tests/unio-lead-session-attach.py`,
+  `tests/unio-lead-session-attach.py`, `tests/unio-lead-session-auto.py`,
   `tests/unio-managed-lead.py`, `tests/unio-managed-lead-codex.py`.
