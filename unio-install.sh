@@ -2955,6 +2955,7 @@ ERRORS = dict(invalid_request=400, job_not_found=404, conflict=409, draft_stale=
               outcome_unknown=409, storage_unavailable=503, native_unavailable=503)
 REASONS = frozenset(('missing_scope', 'missing_validate', 'scope_violation', 'check_failed',
                      'empty_work', 'task_tampered', 'candidate_changed_during_validation',
+                     'worker_ref_mismatch', 'worker_ref_changed_during_validation',
                      'delivery_failed', 'invalid_report_artifact',
                      'budget_refused', 'reviewer_process_failed', 'unknown_verdict', 'candidate_changed_during_review'))
 WARNINGS = frozenset(('native_result_unavailable', 'native_result_invalid', 'binding_stale',
@@ -42704,7 +42705,11 @@ startup_refuse_report() { # $1=root $2=worker $3=task $4=agent $5=phase [$6=reas
     [ -n "$gd" ] && printf '  gitdir: %s\n' "$gd"
     echo '  No provider was started: no admission, no slot, no owner grant, no retry.'
     echo '  This is a Git startup refusal, not a budget, quota or code-quality failure.'
-    echo '  Actionable: inspect the worktree lock (or gitdir) manually, confirm no Git writer is active, then run again.'
+    if [ "$phase" = "worker-ref" ]; then
+      echo "  Actionable: inspect the worktree branch/HEAD manually (expected agent/$worker), then run again."
+    else
+      echo '  Actionable: inspect the worktree lock (or gitdir) manually, confirm no Git writer is active, then run again.'
+    fi
   } >> "$dir/$task.md" 2>/dev/null || true
   {
     echo
@@ -42712,6 +42717,60 @@ startup_refuse_report() { # $1=root $2=worker $3=task $4=agent $5=phase [$6=reas
     printf 'Provider not started: refused at pre-provider Git startup (phase=%s); no admission, slot, owner grant or retry was consumed; not a budget/quota failure.\n' "$phase"
     [ -n "$reason" ] && printf '%s\n' "$reason"
   } >> "$dir/$task.log" 2>/dev/null || true
+}
+
+json_str_encode() { # $1=raw string -> stdout: one bounded, valid UTF-8/ASCII JSON string literal
+  # Uses Python's stdlib json.dumps with UTF-8 'replace' decoding so valid UTF-8
+  # round-trips exactly on JSON decode while non-UTF-8 bytes become U+FFFD
+  # (\ufffd) instead of emitting raw non-UTF-8 bytes into ledger.jsonl.
+  # Falls back to a safe JSON string literal if Python fails so optional ref
+  # display never damages the ledger or skips established events.
+  local encoded=""
+  if encoded=$(printf '%s' "$1" | python3 -I -S -B -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8", errors="replace"), ensure_ascii=True))' 2>/dev/null) && [ -n "$encoded" ]; then
+    printf '%s' "$encoded"
+    return 0
+  fi
+  printf '"<unencodable>"'
+}
+
+worker_ref_check() { # $1=wt $2=worker -> sets REPLY_REF_STATUS, REPLY_REF_OBSERVED, REPLY_REF_DETAIL
+  local wt="$1" worker="$2"
+  local expected="refs/heads/agent/$worker"
+  local head_ref="" head_rc=0 sha=""
+  REPLY_REF_STATUS="unreadable"
+  REPLY_REF_OBSERVED="unreadable"
+  REPLY_REF_DETAIL=""
+  head_ref=$(git -C "$wt" symbolic-ref -q HEAD 2>/dev/null) || head_rc=$?
+  if [ "$head_rc" -eq 0 ] && [ -n "$head_ref" ]; then
+    if [ "$head_ref" = "$expected" ]; then
+      # symbolic-ref succeeds on an unborn branch too: only a resolvable
+      # commit proves the expected ref actually carries the work.
+      if sha=$(git -C "$wt" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) && [ -n "$sha" ]; then
+        REPLY_REF_STATUS="ok"
+        REPLY_REF_OBSERVED="agent/$worker"
+        REPLY_REF_DETAIL=""
+        return 0
+      fi
+      REPLY_REF_STATUS="unborn"
+      REPLY_REF_OBSERVED="agent/$worker"
+      REPLY_REF_DETAIL="worker '$worker' branch 'agent/$worker' has no commit (unborn HEAD), expected a commit on 'agent/$worker'"
+      return 1
+    fi
+    REPLY_REF_STATUS="wrong_branch"
+    REPLY_REF_OBSERVED="${head_ref#refs/heads/}"
+    REPLY_REF_DETAIL="worker '$worker' is on branch '$REPLY_REF_OBSERVED', expected 'agent/$worker'"
+    return 1
+  fi
+  if [ "$head_rc" -eq 1 ] && sha=$(git -C "$wt" rev-parse --short --verify -q 'HEAD^{commit}' 2>/dev/null) && [ -n "$sha" ]; then
+    REPLY_REF_STATUS="detached"
+    REPLY_REF_OBSERVED="detached@$sha"
+    REPLY_REF_DETAIL="worker '$worker' is on detached HEAD ($sha), expected branch 'agent/$worker'"
+    return 1
+  fi
+  REPLY_REF_STATUS="unreadable"
+  REPLY_REF_OBSERVED="unreadable"
+  REPLY_REF_DETAIL="worker '$worker' HEAD ref is unreadable, expected branch 'agent/$worker'"
+  return 1
 }
 
 policy_text_label() { # $1=label; same rejection rules as the policy checker
@@ -44517,6 +44576,11 @@ cmd_run() {
       "Git index is busy or held by an unmanaged process ($gd/index.lock exists). Unio will not remove an existing lock; inspect manually and ensure no Git writer is active before removing it." "$gd"
     die "Git index is busy or held by an unmanaged process ($gd/index.lock exists). Unio will not remove an existing lock; inspect manually and ensure no Git writer is active before removing it."
   fi
+  if ! worker_ref_check "$wt" "$worker"; then
+    startup_refuse_report "$root" "$worker" "$task" "$agent" worker-ref \
+      "$REPLY_REF_DETAIL (status=$REPLY_REF_STATUS, observed=$REPLY_REF_OBSERVED, expected=agent/$worker)" "$gd"
+    die "$REPLY_REF_DETAIL"
+  fi
 
   # efficiency guard: a worker branch behind the base builds against stale
   # code and usually wastes the whole run. Warn, or auto-sync if asked.
@@ -44671,16 +44735,26 @@ cmd_run() {
   [ "$dur" -lt 0 ] && dur=0            # clock source changed mid-run
   # a big gap between the two means the machine slept while the run was open
   [ $(( wallsec - dur )) -gt 60 ] && suspended=1
-  # A failed snapshot (e.g. the worker left a FIFO) must not lose the worker's
-  # real exit, its report or its ledger line: record what is known, mark the
-  # evidence unbound, and finish the receipts before returning nonzero.
-  local snap_failed=0 record_failed=0
-  if revision_after=$(quality snapshot "$root" "$worker" "$task"); then
+  # A failed snapshot (e.g. the worker left a FIFO) or wrong worker ref must not
+  # lose the worker's real exit, its report or its ledger line: record what is
+  # known, mark the evidence unbound, and finish the receipts before returning nonzero.
+  local snap_failed=0 record_failed=0 ref_failed=0 ref_status="ok" ref_observed="agent/$worker" ref_detail=""
+  if ! worker_ref_check "$wt" "$worker"; then
+    ref_failed=1
+    ref_status="$REPLY_REF_STATUS"
+    ref_observed="$REPLY_REF_OBSERVED"
+    ref_detail="$REPLY_REF_DETAIL"
+  fi
+  if [ "$ref_failed" = 0 ] && revision_after=$(quality snapshot "$root" "$worker" "$task"); then
     quality update "$root" "$worker" "$task" end "$revision_after" "$rc" || record_failed=1
   else
-    snap_failed=1
+    [ "$ref_failed" = 1 ] || snap_failed=1
     quality update "$root" "$worker" "$task" end-unbound "$revision_before" "$rc" || record_failed=1
-    echo "!! post-run snapshot failed — exit=$rc is recorded, but the result is not bound to the current worktree and is not ready; fix the worktree, then run again" >&2
+    if [ "$ref_failed" = 1 ]; then
+      echo "!! post-run worker ref check failed (status=$ref_status, observed=$ref_observed, expected=agent/$worker, original_exit=$rc) — $ref_detail; result is unbound and not ready" >&2
+    else
+      echo "!! post-run snapshot failed — exit=$rc is recorded, but the result is not bound to the current worktree and is not ready; fix the worktree, then run again" >&2
+    fi
   fi
   [ "$record_failed" = 0 ] || echo "!! could not persist the structured result for '$task' — see the error above" >&2
   local wt_state=""
@@ -44739,6 +44813,7 @@ cmd_run() {
     [ "$suspended" = 1 ] && echo "!! machine slept mid-run: ${wallsec}s wall clock, ${dur}s actually working" \
                                  "— don't leave background runs open overnight"
     [ "$snap_failed" = 1 ] && echo "!! post-run snapshot failed — exit=$rc recorded; structured result unbound and not ready"
+    [ "$ref_failed" = 1 ] && echo "!! post-run worker ref mismatch (status=$ref_status, observed=$ref_observed, expected=agent/$worker, original_exit=$rc) — $ref_detail; structured result unbound and not ready"
     echo
     echo "### git status (branch, staged/unstaged)"
     [ -z "$wt_state" ] || printf '%s\n' "$wt_state"
@@ -44764,8 +44839,8 @@ cmd_run() {
   [ -z "$limit_warning" ] || echo "$limit_warning" >&2
   rm -f "$norm"
 
-  ledger_add "$root" "$(printf '{"event":"run","ts":"%s","task":"%s","worker":"%s","agent":"%s","exit":%d,"duration_s":%d,"wall_s":%d,"suspended":%d,"snapshot_failed":%d,"commits":%d,"files":%d,"insertions":%d,"deletions":%d,"uncommitted":%d,"wall":%d}' \
-    "$(date -Is)" "$task" "$worker" "$agent" "$rc" "$dur" "$wallsec" "$suspended" "$snap_failed" "$commits" "$files" "$ins" "$dels" "$unc" "$wall")"
+  ledger_add "$root" "$(printf '{"event":"run","ts":"%s","task":"%s","worker":"%s","agent":"%s","exit":%d,"duration_s":%d,"wall_s":%d,"suspended":%d,"snapshot_failed":%d,"worker_ref_failed":%d,"worker_ref_status":"%s","worker_ref_observed":%s,"commits":%d,"files":%d,"insertions":%d,"deletions":%d,"uncommitted":%d,"wall":%d}' \
+    "$(date -Is)" "$task" "$worker" "$agent" "$rc" "$dur" "$wallsec" "$suspended" "$snap_failed" "$ref_failed" "$ref_status" "$(json_str_encode "$ref_observed")" "$commits" "$files" "$ins" "$dels" "$unc" "$wall")"
 
   if [ "$suspended" = 1 ]; then
     echo "exit=$rc duration=${dur}s (machine slept — ${wallsec}s wall) — report: $report"
@@ -44773,8 +44848,8 @@ cmd_run() {
     echo "exit=$rc duration=${dur}s — report: $report"
   fi
   local verify_rc=0
-  if [ "$snap_failed" = 1 ] || [ "$record_failed" = 1 ]; then
-    verify_rc=2   # no trustworthy revision to verify against
+  if [ "$snap_failed" = 1 ] || [ "$ref_failed" = 1 ] || [ "$record_failed" = 1 ]; then
+    verify_rc=2   # no trustworthy revision/ref to verify against
   elif [ "${UNIO_AUTO_VERIFY:-0}" = "1" ]; then
     # Keep the same lock across automatic validation; no new run may intervene.
     cmd_verify "$worker" "$task" locked || verify_rc=$?
@@ -45287,9 +45362,17 @@ cmd_verify() {
     export UNIO_DELIVERY_DIR="$deliv_dest"
     export UNIO_DELIVERY_BINDING="$deliv_binding"
   fi
+  local ref_before_failed=0 ref_after_failed=0 ref_status="ok" ref_observed="agent/$worker" ref_detail=""
+  if ! worker_ref_check "$wt" "$worker"; then
+    ref_before_failed=1
+    ref_status="$REPLY_REF_STATUS"
+    ref_observed="$REPLY_REF_OBSERVED"
+    ref_detail="$REPLY_REF_DETAIL"
+  fi
+
   local vrun=0 vfail=0 vout="" cmd out rc
   while IFS= read -r line; do
-    [ "$delivery_failed" = 0 ] || break
+    [ "$delivery_failed" = 0 ] && [ "$ref_before_failed" = 0 ] || break
     case "$line" in '$ '*) ;; *) continue;; esac
     cmd="${line#\$ }"
     vrun=$((vrun+1))
@@ -45329,16 +45412,17 @@ cmd_verify() {
   fi
 
   local verdict="PASS" ret=0
-  if [ "$scope" = "VIOLATION" ] || [ "$vfail" -gt 0 ] || [ "$empty" = 1 ] || [ "$tampered" = 1 ] || [ "$report_failed" = 1 ] || [ "$delivery_failed" = 1 ]; then verdict="FAIL"; ret=1; fi
+  if [ "$scope" = "VIOLATION" ] || [ "$vfail" -gt 0 ] || [ "$empty" = 1 ] || [ "$tampered" = 1 ] || [ "$report_failed" = 1 ] || [ "$delivery_failed" = 1 ] || [ "$ref_before_failed" = 1 ]; then verdict="FAIL"; ret=1; fi
   local reasons=""
   [ "$scope" != "UNCHECKED" ] || reasons="missing_scope"
-  [ "$vrun" -gt 0 ] || [ "$delivery_failed" = 1 ] || reasons="${reasons:+$reasons,}missing_validate"
+  [ "$vrun" -gt 0 ] || [ "$delivery_failed" = 1 ] || [ "$ref_before_failed" = 1 ] || reasons="${reasons:+$reasons,}missing_validate"
   [ "$scope" != "VIOLATION" ] || reasons="${reasons:+$reasons,}scope_violation"
   [ "$vfail" -eq 0 ] || reasons="${reasons:+$reasons,}check_failed"
   [ "$empty" != 1 ] || reasons="${reasons:+$reasons,}empty_work"
   [ "$report_failed" = 0 ] || reasons="${reasons:+$reasons,}invalid_report_artifact"
   [ "$delivery_failed" = 0 ] || reasons="${reasons:+$reasons,}delivery_failed"
   [ "$tampered" != 1 ] || reasons="${reasons:+$reasons,}task_tampered"
+  [ "$ref_before_failed" = 0 ] || reasons="${reasons:+$reasons,}worker_ref_mismatch"
   if [ "$ret" = 0 ] && { [ "$scope" = "UNCHECKED" ] || [ "$vrun" = 0 ]; }; then
     verdict="INCOMPLETE"; ret=2
   fi
@@ -45348,12 +45432,25 @@ cmd_verify() {
     reasons="${reasons:+$reasons,}candidate_changed_during_validation"
     if [ "$ret" = 0 ]; then verdict="INCOMPLETE"; ret=2; fi
   fi
+  if [ "$ref_before_failed" = 0 ] && ! worker_ref_check "$wt" "$worker"; then
+    ref_after_failed=1
+    ref_status="$REPLY_REF_STATUS"
+    ref_observed="$REPLY_REF_OBSERVED"
+    ref_detail="$REPLY_REF_DETAIL"
+    verdict="FAIL"; ret=1
+    reasons="${reasons:+$reasons,}worker_ref_changed_during_validation"
+  fi
   local validation_state
   case "$verdict" in PASS) validation_state=passed;; FAIL) validation_state=failed;; *) validation_state=incomplete;; esac
   quality update "$root" "$worker" "$task" validation "$revision_before" "$validation_state" "$scope" "$vrun" "$vfail" "$reasons" || return $?
 
   local pcount; pcount=$(printf '%s\n' "$changed" | grep -c .) || true
   echo "== verify $worker / $task =="
+  if [ "$ref_before_failed" = 1 ] || [ "$ref_after_failed" = 1 ]; then
+    echo "ref      : MISMATCH ($ref_status: observed=$ref_observed, expected=agent/$worker)"
+  else
+    echo "ref      : OK (agent/$worker)"
+  fi
   case "$scope" in
     OK)        echo "scope    : OK (${#pats[@]} pattern(s))";;
     UNCHECKED) echo "scope    : UNCHECKED — no '- path' lines under '## Allowed scope'";;
@@ -45365,22 +45462,27 @@ cmd_verify() {
       echo "warning  : $w"
     done
   fi
-  if [ "$delivery_failed" = 1 ] && [ "$vrun" -eq 0 ]; then echo "validate : blocked — required delivery failed preflight"
+  if [ "$ref_before_failed" = 1 ] && [ "$vrun" -eq 0 ]; then echo "validate : blocked — worker ref mismatch ($ref_status: observed=$ref_observed, expected=agent/$worker)"
+  elif [ "$delivery_failed" = 1 ] && [ "$vrun" -eq 0 ]; then echo "validate : blocked — required delivery failed preflight"
   elif [ "$vrun" -eq 0 ]; then echo "validate : none — no '\$ ' command lines under '## Validate'"
   else echo "validate : $((vrun-vfail))/$vrun passed"; printf '%s' "$vout"; fi
   echo "changes  : commits=$commits, paths touched=$pcount"
   [ "$empty" = 1 ] && echo "!! EMPTY — no commits and no uncommitted changes: no-op or overclaim"
   [ "$tampered" = 1 ] && echo "!! TAMPERED — the task file changed after the run; the scope enforced here is not the scope that was dispatched"
   [ "$delivery_failed" = 1 ] && echo "!! DELIVERY FAILED — required delivery incomplete, changed, or unsafe: $delivery_error"
+  [ "$ref_before_failed" = 1 ] && echo "!! WORKER REF MISMATCH — $ref_detail (status=$ref_status, observed=$ref_observed, expected=agent/$worker)"
+  [ "$ref_after_failed" = 1 ] && echo "!! WORKER REF CHANGED DURING VALIDATION — $ref_detail (status=$ref_status, observed=$ref_observed, expected=agent/$worker)"
   echo "verdict  : $verdict"
   [ -z "$reasons" ] || echo "reasons  : $reasons"
 
   {
     echo
-    echo "### verify $(date -Is) — worker=$worker scope=$scope validate=$((vrun-vfail))/$vrun empty=$empty verdict=$verdict"
+    echo "### verify $(date -Is) — worker=$worker ref=$ref_status scope=$scope validate=$((vrun-vfail))/$vrun empty=$empty verdict=$verdict"
     [ -z "$reasons" ] || echo "reasons: $reasons"
     [ "$tampered" = 1 ] && echo "!! task file changed since the run — the scope being enforced is not the scope that was dispatched"
     [ "$delivery_failed" = 1 ] && echo "!! DELIVERY FAILED — $delivery_error"
+    [ "$ref_before_failed" = 1 ] && echo "!! WORKER REF MISMATCH — $ref_detail (status=$ref_status, observed=$ref_observed, expected=agent/$worker)"
+    [ "$ref_after_failed" = 1 ] && echo "!! WORKER REF CHANGED DURING VALIDATION — $ref_detail (status=$ref_status, observed=$ref_observed, expected=agent/$worker)"
     if [ ${#scope_warnings[@]} -gt 0 ]; then
       local w
       for w in "${scope_warnings[@]:0:10}"; do
@@ -45391,8 +45493,8 @@ cmd_verify() {
     [ -n "$vout" ] && printf '%s' "$vout"
   } >> "$root/coord/reports/$task.md"
 
-  ledger_add "$root" "$(printf '{"event":"verify","ts":"%s","task":"%s","worker":"%s","scope":"%s","validate_run":%d,"validate_failed":%d,"commits":%d,"empty":%d,"tampered":%d,"verdict":"%s"}' \
-    "$(date -Is)" "$task" "$worker" "$scope" "$vrun" "$vfail" "$commits" "$empty" "$tampered" "$verdict")"
+  ledger_add "$root" "$(printf '{"event":"verify","ts":"%s","task":"%s","worker":"%s","ref_status":"%s","ref_observed":%s,"scope":"%s","validate_run":%d,"validate_failed":%d,"commits":%d,"empty":%d,"tampered":%d,"verdict":"%s"}' \
+    "$(date -Is)" "$task" "$worker" "$ref_status" "$(json_str_encode "$ref_observed")" "$scope" "$vrun" "$vfail" "$commits" "$empty" "$tampered" "$verdict")"
 
   return "$ret"
 }

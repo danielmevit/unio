@@ -60,6 +60,7 @@ ERRORS = dict(invalid_request=400, job_not_found=404, conflict=409, draft_stale=
               outcome_unknown=409, storage_unavailable=503, native_unavailable=503)
 REASONS = frozenset(('missing_scope', 'missing_validate', 'scope_violation', 'check_failed',
                      'empty_work', 'task_tampered', 'candidate_changed_during_validation',
+                     'worker_ref_mismatch', 'worker_ref_changed_during_validation',
                      'delivery_failed', 'invalid_report_artifact',
                      'budget_refused', 'reviewer_process_failed', 'unknown_verdict', 'candidate_changed_during_review'))
 WARNINGS = frozenset(('native_result_unavailable', 'native_result_invalid', 'binding_stale',
