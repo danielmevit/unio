@@ -778,7 +778,7 @@ def run_boundary_and_eviction_scenarios(base):
         assert boot is not None
 
         # A. Wrong boot_id -> Unknown, never running, never LOW
-        proc = subprocess.Popen(['sleep', '60'])
+        proc = subprocess.Popen(['sleep', '300'])
         h.children.append(proc)
         stat_raw = Path('/proc/%d/stat' % proc.pid).read_bytes()
         rest = stat_raw[stat_raw.rfind(b')') + 2:].split()

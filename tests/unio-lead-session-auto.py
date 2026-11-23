@@ -801,7 +801,10 @@ def scenario_wire(base):
         time.sleep(0.3)   # let the mutation cycle settle
         frozen = len(ws.settings_calls())
         wire0 = len(ws.wire())
-        time.sleep(0.5)
+        wait_until(lambda: len([r for r in ws.wire(after=wire0)
+                                if r.get('event') == 'rpc']) >= 3,
+                   what='steady-state read burst')
+        time.sleep(0.2)
         assert len(ws.settings_calls()) == frozen, 'no extra settings calls'
         delta = ws.wire(after=wire0)
         methods = [rec['method'] for rec in delta if rec.get('event') == 'rpc']

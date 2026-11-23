@@ -38,13 +38,18 @@ automation; `auto resume` is authority only. Additive attach surface:
 metadata-only read_latest_turn, read-only feature_probe, the `auto`
 journal source. Effective provider effort remains Unknown; no feature flag
 is flipped; no turn/start, thread resume/start/fork, no new thread, no
-extra inference during a wait. Proven by tests/unio-lead-session-auto.py
-and tests/unio-lead-session-auto-native-events.py (deterministic fake
-transport plus packaged-CLI mock workers): idle without workers, live
-foreground and background owners, 537 prior retries, alternate receipt
-order, reused tasks, restart, wrong boot, missing receipt, nonregular
-PID file, FIFO seen_receipts, exact-attempt wake for XHIGH, obsolete
-completion ignored, manual override, interrupted Unknown, failed setter,
-same-thread history, request-mode display, no extra calls. Live
-activation in the owner's real conversation remains a separate lead
+extra inference during a wait. Proven by tests/unio-lead-session-auto.py,
+tests/unio-lead-session-auto-native-events.py, and
+tests/unio-lead-session-auto-lifecycle.py (deterministic fake transport,
+packaged-CLI mock workers, and offline fault fixtures): idle without
+workers, live foreground and background owners, 537 prior retries,
+alternate receipt order, reused tasks, restart, wrong boot, missing
+receipt, nonregular PID file, FIFO seen_receipts, exact-attempt wake for
+XHIGH before substantive work, obsolete completion ignored, manual
+override, interrupted Unknown, failed setter (unavailable + uncertain with
+no blind retry), same-thread history, request-mode display, no extra calls,
+bounded transient state/lock handling, non-flooding retryable admission
+skips, managed-owner guard and post-spawn rollback on start, truthful dead
+observer status, and fresh locked history retention on stop.
+Live activation in the owner's real conversation remains a separate lead
 check after independent review.
