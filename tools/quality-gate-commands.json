@@ -1332,6 +1332,17 @@
       ]
     },
     {
+      "id": "test-unio-worker-ref-validation",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-worker-ref-validation.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
+    },
+    {
       "id": "test-unio-native-stop",
       "argv": [
         "python3",
