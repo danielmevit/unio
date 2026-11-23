@@ -1,6 +1,6 @@
 # GitHub Copilot Free / Balanced
 
-Unio 0.5.9 packages `tools/copilot-worker.py` as a bounded routine
+Unio 0.5.9 introduced `tools/copilot-worker.py` as a bounded routine
 proposal worker alongside Vibe and Perplexity, without installing or authenticating
 any external tool. Follow [the fleet guide](../development/AGENT-FLEET.md)
 for assignments and shared budget groups.
@@ -44,13 +44,14 @@ remaining Free allowance.
 
 From an initialized Unio project, create a private receipt parent and add
 an alias to your existing `agents.conf` without replacing its other entries.
-Use the installed 0.5.9 helper, or the reviewed source-checkout helper:
+Use an installed Unio release with current Copilot CLI support, or the
+reviewed helper from a source checkout:
 
 ```text
 copilot=python3 '/absolute/path/to/unio/tools/copilot-worker.py' --receipt-dir '/absolute/private/copilot-proposals'
 ```
 
-With 0.5.9, the installed helper path is
+The installed helper path is
 `~/.config/unio/lib/adapters/copilot-worker.py` (or under `UNIO_CONF_DIR`).
 Keep the receipt parent outside the Git checkout, owned by you and mode 0700.
 The adapter requires it to exist; it never creates an account or dependency.
@@ -93,9 +94,9 @@ denied `read,write,shell,url,memory`), disabled hooks and MCP servers, remote
 sync disabled (`--sync-session=off` with `remoteSessions` and
 `ahpEnvironment.acceptRemoteConnections` verified disabled/unset, or legacy
 `--no-remote --no-remote-export`), and no custom instructions, BASH_ENV or
-experimental mode. Explicit `## Outcome implementation` declarations are refused
-(`blocked_no_repo_access`) before any native CLI call (see
-[worker outcomes](../WORKER-OUTCOMES.md) and [remote policy](../REMOTE-POLICY.md)).
+experimental mode. A task with a `## Outcome` heading and `implementation` on
+its own line is refused with `blocked_no_repo_access` before any native CLI call.
+See [worker outcomes](../WORKER-OUTCOMES.md) and [remote policy](../REMOTE-POLICY.md).
 Missing safety or remote-sync controls, active plugins (`enabled: true`),
 malformed plugin metadata, or extensions cause refusal before invoking the
 model; explicitly disabled plugins (`enabled: false` with valid `name` and
@@ -178,11 +179,12 @@ or proposal text.
 
 ## Trial status
 
-Current offline verification covers Copilot CLI `1.0.108` and stock `1.0.114`
-metadata checks (`sync_session_off`, `auto_fallback: unset`, `remote: accepted`,
+Offline metadata checks passed on installed Copilot CLI `1.0.108` before
+the local CLI update and on stock `1.0.114` during lead and independent review.
+These checks cover the current controls (`sync_session_off`, `auto_fallback: unset`, `remote: accepted`,
 `plugins.explicitly_disabled: 1`, `extensions: accepted`, `mcp.names_count: 1`,
-`provider_calls: 0`) plus mocked-CLI unit/integration tests with no live
-Copilot inference.
+`provider_calls: 0`). The mocked-CLI suite also exercises both legacy and
+current flag layouts. Neither check used live Copilot inference.
 
 Historically, on 2026-10-10 the corrected adapter passed seven focused offline checks and
 three shipping/discovery checks. A real native Unio corrective task returned a

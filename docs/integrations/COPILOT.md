@@ -42,8 +42,8 @@ output before creating a run receipt:
   non-empty, or symlinked.
 - **Proposal-only restrictions**: The adapter passes `--available-tools=view`,
   excludes agent/skill/ask tools, denies `read,write,shell,url,memory`, and
-  refuses explicit `## Outcome implementation` declarations with
-  `blocked_no_repo_access` before any native CLI call.
+  refuses a task with a `## Outcome` heading and `implementation` on its own
+  line with `blocked_no_repo_access` before any native CLI call.
 
 ## Receipt schema 1 compatibility and additive transport metadata
 
