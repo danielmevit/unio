@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
 # SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
-"""Optional GitHub Copilot CLI 1.0.95 Balanced (Auto) routine-proposal worker.
+"""Optional GitHub Copilot CLI routine-proposal worker.
 
 Text proposals only: no model tools, patch execution or retry. Delivery is the
 installed CLI's JSONL transport, not rendered text. The parent shell and the
@@ -23,7 +23,6 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.95"
 PROMPT_BYTES = 1048576
 OUTPUT_BYTES = 8388608
 META_BYTES = 1048576
@@ -61,6 +60,15 @@ CHANGE_KEYS = {"linesAdded", "linesRemoved", "filesModified"}
 AVAILABLE = ("view",)
 EXCLUDED = ("task", "list_agents", "read_agent", "write_agent", "skill", "ask_user")
 DENIED = ("read", "write", "shell", "url", "memory")
+REQUIRED_SAFETY_FLAGS = (
+    "--no-auto-update", "--model", "--auto-tier", "--max-ai-credits",
+    "--usage-output-file", "--log-dir", "--log-level", "--stream",
+    "--output-format", "--silent", "--no-custom-instructions",
+    "--no-ask-user", "--no-experimental", "--no-bash-env",
+    "--disable-builtin-mcps", "--secret-env-vars", "--disable-mcp-server",
+    "--available-tools", "--excluded-tools", "--deny-tool",
+    "--allow-all-tools",
+)
 
 
 class Refusal(Exception):
@@ -407,14 +415,56 @@ def metadata(cli, env, cwd, *command):
     return owned_call([cli, "--no-auto-update", *command], env, 60, cwd, output_limit=META_BYTES)
 
 
-def auto_fallback_setting(cli, env, cwd):
-    code, out, err = metadata(cli, env, cwd, "config", "continueOnAutoMode")
+def parse_cli_version(raw):
+    """Extract reported CLI version string from --version output, or 'unknown'."""
+    lines = raw.decode("utf-8", errors="replace").strip().splitlines()
+    if not lines:
+        return "unknown"
+    first = lines[0].strip()
+    prefix = "GitHub Copilot CLI "
+    if first.startswith(prefix):
+        ver = first[len(prefix):].rstrip(".")
+        if ver and identifier(ver):
+            return ver
+    return "unknown"
+
+
+def probe_capabilities(cli, env, cwd):
+    """Verify required safety controls from bounded offline --help output."""
+    code, help_raw, _ = metadata(cli, env, cwd, "--help")
+    if code or not help_raw.strip():
+        raise Refusal("unsupported_cli")
+    help_text = help_raw.decode("utf-8", errors="replace")
+    options = set(re.findall(r"--[a-z0-9-]+", help_text))
+    if any(flag not in options for flag in REQUIRED_SAFETY_FLAGS):
+        raise Refusal("missing_safety_control")
+    if "--no-remote" in options and "--no-remote-export" in options:
+        return "legacy_no_remote", ["--no-remote", "--no-remote-export"]
+    if "--sync-session" in options and re.search(r"--sync-session(?:\[=[^\]]*\boff\b[^\]]*\]|[^\n]*\boff\b)", help_text):
+        return "sync_session_off", ["--sync-session=off"]
+    raise Refusal("missing_remote_sync_control")
+
+
+def bool_config_setting(cli, env, cwd, key, enabled_refusal, invalid_refusal):
+    code, out, err = metadata(cli, env, cwd, "config", key)
     value = out.decode("utf-8", errors="replace").strip()
     if code == 1 and not value and not err.strip():
         return "unset"
     if code == 0 and value == "false":
         return "false"
-    raise Refusal("auto_fallback_enabled" if code == 0 and value == "true" else "unrecognized_auto_fallback_setting")
+    raise Refusal(enabled_refusal if code == 0 and value == "true" else invalid_refusal)
+
+
+def auto_fallback_setting(cli, env, cwd):
+    return bool_config_setting(cli, env, cwd, "continueOnAutoMode",
+                               "auto_fallback_enabled", "unrecognized_auto_fallback_setting")
+
+
+def remote_control_setting(cli, env, cwd):
+    """Ensure owner config does not enable remote steering or incoming connections."""
+    for key in ("remoteSessions", "ahpEnvironment.acceptRemoteConnections"):
+        bool_config_setting(cli, env, cwd, key,
+                            "remote_control_enabled", "unrecognized_remote_control_setting")
 
 
 def refuse_plugins(cli, env, cwd):
@@ -425,8 +475,19 @@ def refuse_plugins(cli, env, cwd):
         plugins = None
     if not isinstance(plugins, list):
         raise Refusal("invalid_plugin_metadata")
-    if plugins:
-        raise Refusal("plugins_present")
+    disabled = []
+    for item in plugins:
+        if not isinstance(item, dict):
+            raise Refusal("invalid_plugin_metadata")
+        name = item.get("name")
+        source = item.get("source")
+        enabled = item.get("enabled")
+        if not identifier(name) or not identifier(source) or not isinstance(enabled, bool):
+            raise Refusal("invalid_plugin_metadata")
+        if enabled:
+            raise Refusal("plugins_present")
+        disabled.append(name)
+    return sorted(disabled)
 
 
 def refuse_extensions(env):
@@ -598,10 +659,8 @@ def main():
         cli = os.path.realpath(cli)
         env = route_environment(parent / "unused-providers.json")
         code, version, _ = owned_call([cli, "--no-auto-update", "--version"], env, 30, parent, output_limit=4096)
-        lines = version.decode("utf-8", errors="replace").strip().splitlines()
-        # Later lines may announce an update; only the first identifies the binary.
-        if code or not lines or lines[0].strip() not in {"GitHub Copilot CLI " + VERSION, "GitHub Copilot CLI " + VERSION + "."}:
-            raise Refusal("unsupported_cli")
+        cli_version = parse_cli_version(version) if code == 0 else "unknown"
+        remote_sync_mode, remote_sync_flags = probe_capabilities(cli, env, parent)
         directory = Path(tempfile.mkdtemp(prefix="copilot-run-", dir=parent))
         receipt = directory / "receipt.json"
         proposal = directory / "proposal.md"
@@ -609,10 +668,11 @@ def main():
         usage = directory / "usage.json"
         stderr_path = directory / "native-stderr.log"
         record = dict(schema_version=1, started_at=date(), role="routine_proposal",
-                      transport="GitHub Copilot CLI", cli_version=VERSION, cli_sha256=file_sha256(cli),
+                      transport="GitHub Copilot CLI", cli_version=cli_version, cli_sha256=file_sha256(cli),
                       task_sha256=hashlib.sha256(data).hexdigest(), task_bytes=len(data), prompt_transport="stdin",
                       declared_outcome=outcome_declaration,
-                      output_transport="copilot_jsonl_1.0.95",
+                      output_transport="copilot_jsonl",
+                      remote_sync_mode=remote_sync_mode,
                       budget_group="copilot", subscription="owner_reported_free", remaining_allowance="unknown",
                       requested_route=dict(name="Balanced", model="auto", auto_tier="balance"),
                       requested_effort="not_configurable_auto", effective_model="unknown", effective_ai_lab="unknown",
@@ -640,17 +700,20 @@ def main():
         if code:
             raise Refusal("git_init_failed")
         record["continue_on_auto_mode"] = auto_fallback_setting(cli, env, work)
-        refuse_plugins(cli, env, work)
+        if remote_sync_mode == "sync_session_off":
+            remote_control_setting(cli, env, work)
+        disabled_plugins = refuse_plugins(cli, env, work)
         refuse_extensions(env)
         names = mcp_names(cli, env, work)
-        record.update(plugins=0, extensions="none", disabled_mcp_servers=names, builtin_mcps="disabled",
+        record.update(plugins=0, disabled_plugins=disabled_plugins, extensions="none",
+                      disabled_mcp_servers=names, builtin_mcps="disabled",
                       model_tools=dict(available=list(AVAILABLE), excluded=list(EXCLUDED), denied=list(DENIED)))
         argv = [cli, "--no-auto-update", "--model", "auto", "--auto-tier", "balance",
                 "--max-ai-credits", str(args.max_ai_credits), "--usage-output-file", str(usage),
                 "--log-dir", str(directory / "native-logs"), "--log-level", "none",
                 "--stream", "off", "--output-format", "json", "--silent",
                 "--no-custom-instructions", "--no-ask-user", "--no-experimental", "--no-bash-env",
-                "--no-remote", "--no-remote-export", "--disable-builtin-mcps",
+                *remote_sync_flags, "--disable-builtin-mcps",
                 "--secret-env-vars=" + ",".join(KEEP_ENV + ("GH_TOKEN", "GITHUB_TOKEN"))]
         for name in names:
             argv.append("--disable-mcp-server=" + name)
