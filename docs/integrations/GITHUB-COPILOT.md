@@ -7,13 +7,16 @@ for assignments and shared budget groups.
 
 ## What Balanced selects
 
-On the inspected Copilot CLI 1.0.95, Balanced maps to `--model auto
---auto-tier balance`. It is an automatic routing profile, not a fixed model,
-AI lab or reasoning-effort level. GitHub selects eligible models under the
-account's plan and policies. This exact Auto route rejects explicit reasoning-effort flags, so the
-adapter omits them and records effective effort as Unknown. Balance does
-not mean medium or high reasoning. No max/ultra request is made. An unsupported version or setting fails rather
-than silently changing routes.
+Balanced maps to `--model auto --auto-tier balance`. It is an automatic
+routing profile, not a fixed model, AI lab or reasoning-effort level. GitHub
+selects eligible models under the account's plan and policies. This exact Auto
+route rejects explicit reasoning-effort flags, so the adapter omits them and
+records effective model, effective AI lab, effective effort and remaining
+allowance as Unknown (`effective_model`, `effective_ai_lab`, `effective_effort`,
+`remaining_allowance` stay `"unknown"`). Balance does not mean medium or high
+reasoning. No max/ultra request is made. An unsupported CLI or missing safety
+or remote-sync control fails closed before invoking the model rather than
+silently changing routes.
 
 The owner reports Copilot Free. Its included allowance is the only authorized
 funding; no purchase, upgrade, billing change, paid API or local fallback is
@@ -24,9 +27,12 @@ turn a paid account into a Free one.
 ## Manual setup
 
 Install the official [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli)
-if needed. This adapter supports the inspected 1.0.95 executable and opts out
-of automatic updates for each call. Sign in directly in your terminal if
-needed; do not paste tokens or login output into tasks, chat or Git:
+if needed. This adapter verifies required safety and remote-sync controls
+offline via `--help` capability probing (supporting current `1.0.108`/`1.0.114`
+releases with `--sync-session=off` as well as legacy `1.0.95`
+`--no-remote --no-remote-export`) and passes `--no-auto-update` on every call.
+Sign in directly in your terminal if needed; do not paste tokens or login
+output into tasks, chat or Git:
 
 ```bash
 copilot login
@@ -81,26 +87,40 @@ Native credentials remain in place; local model definitions are not edited.
 There is no local model, paid API, alternate account, fleet or automatic
 continuation fallback.
 
-Each call uses a new neutral private directory, explicit tool restrictions,
-disabled hooks and MCP servers, no remote export/control, custom instructions,
-BASH_ENV or experimental mode. Configured plugins or extensions that the
-wrapper cannot safely exclude cause refusal. These are execution controls
-on a trusted host, not an operating-system sandbox or a guarantee about
-upstream GitHub behavior. Review any update before widening compatibility.
+Each call uses `--no-auto-update`, a new neutral private directory, explicit
+tool restrictions (`--available-tools=view`, excluded agent/skill/ask tools, and
+denied `read,write,shell,url,memory`), disabled hooks and MCP servers, remote
+sync disabled (`--sync-session=off` with `remoteSessions` and
+`ahpEnvironment.acceptRemoteConnections` verified disabled/unset, or legacy
+`--no-remote --no-remote-export`), and no custom instructions, BASH_ENV or
+experimental mode. Explicit `## Outcome implementation` declarations are refused
+(`blocked_no_repo_access`) before any native CLI call (see
+[worker outcomes](../WORKER-OUTCOMES.md) and [remote policy](../REMOTE-POLICY.md)).
+Missing safety or remote-sync controls, active plugins (`enabled: true`),
+malformed plugin metadata, or extensions cause refusal before invoking the
+model; explicitly disabled plugins (`enabled: false` with valid `name` and
+`source`) are admitted and recorded in `disabled_plugins` with `plugins: 0`.
+These are execution controls on a trusted host, not an operating-system sandbox
+or a guarantee about upstream GitHub behavior. Review any update before
+widening compatibility.
 
 ## Machine-readable delivery
 
-Installed Copilot CLI 1.0.95 help describes `--output-format json` as JSONL,
-one JSON object per line. The wrapper keeps `--stream off` and `--silent`,
-and adds that format. It does not use rendered text. This transport shipped in 0.5.18. The 0.5.19 candidate additionally accepts
-the native `codeChanges.filesModified` array, including `[]`, while retaining
-the non-negative integer shape used by earlier fixtures. See the
+The adapter invokes Copilot CLI with `--output-format json` (JSONL, one JSON
+object per line), `--stream off`, and `--silent`; it does not use rendered text.
+Receipts keep `schema_version` 1 and `output_transport: "copilot_jsonl_1.0.95"`
+for legacy reader compatibility while exposing `output_transport_format:
+"copilot_jsonl"`, the reported `cli_version`, `remote_sync_mode`, and
+`disabled_plugins` additively. The parser also accepts the native
+`codeChanges.filesModified` array, including `[]`, while retaining the
+non-negative integer shape used by earlier fixtures. See the
 [terminal-result contract](COPILOT.md) for exact accepted shapes and limits.
-The compatibility fix has native-source, saved actual-stream replay and
-fake-CLI evidence; no fresh live Copilot call is claimed.
+Current `1.0.108` and `1.0.114` compatibility has offline metadata and fake-CLI
+evidence; no fresh live Copilot call is claimed.
 
-The contract was read from the installed 1.0.95 executable
-(`@github/copilot` 1.0.95, build `f5ba5057`), not from a live model call.
+Historically, the JSONL wire contract was read from the installed `1.0.95`
+executable (`@github/copilot` 1.0.95, build `f5ba5057`), not from a live model
+call.
 `Han` writes `JSON.stringify(sessionEvent)` plus a line feed. It omits
 internal model-log events and a fixed exclusion set that includes
 `session.idle`, `assistant.streaming_delta`, `assistant.usage`, permission
@@ -158,7 +178,13 @@ or proposal text.
 
 ## Trial status
 
-On 2026-10-10 the corrected adapter passed seven focused offline checks and
+Current offline verification covers Copilot CLI `1.0.108` and stock `1.0.114`
+metadata checks (`sync_session_off`, `auto_fallback: unset`, `remote: accepted`,
+`plugins.explicitly_disabled: 1`, `extensions: accepted`, `mcp.names_count: 1`,
+`provider_calls: 0`) plus mocked-CLI unit/integration tests with no live
+Copilot inference.
+
+Historically, on 2026-10-10 the corrected adapter passed seven focused offline checks and
 three shipping/discovery checks. A real native Unio corrective task returned a
 useful routing/budget documentation draft: Source 0, native 0, adapter 0,
 10.958seconds. Native usage reported one user request and model metric label

@@ -25,6 +25,7 @@ assert a[0]=='--no-auto-update',a
 a=a[1:]
 mode=os.environ.get('FAKE_MODE','ok')
 if a==['--version']:
+ if 'FAKE_VERSION_LINE' in os.environ:print(os.environ['FAKE_VERSION_LINE']);raise SystemExit()
  print('GitHub Copilot CLI '+os.environ.get('FAKE_VERSION','1.0.108')+'.')
  print('A newer version 9.9.9 is available.');raise SystemExit()
 if a==['--help']:
@@ -238,8 +239,10 @@ class CopilotTests(unittest.TestCase):
         proposal = Path(r["proposal_path"]).read_bytes()
         self.assertEqual(proposal, b"Proposal: rename the helper.")
         self.assertEqual(channel.read_bytes(), proposal)
+        self.assertEqual(r["schema_version"], 1)
         self.assertEqual(r["proposal_source"], "assistant.message")
-        self.assertEqual(r["output_transport"], "copilot_jsonl")
+        self.assertEqual(r["output_transport"], "copilot_jsonl_1.0.95")
+        self.assertEqual(r["output_transport_format"], "copilot_jsonl")
         self.assertEqual(r["remote_sync_mode"], "sync_session_off")
         self.assertEqual(r["cli_version"], "1.0.108")
         raw = Path(r["raw_stdout_path"]).read_bytes()
@@ -280,17 +283,39 @@ class CopilotTests(unittest.TestCase):
 
     def test_legacy_and_current_cli_switch_behavior(self):
         for env, ver, sync_mode in [
+            (dict(FAKE_VERSION="1.0.114", FAKE_HELP_MODE="current", EXPECT_SYNC_MODE="sync_session_off"), "1.0.114", "sync_session_off"),
             (dict(FAKE_VERSION="1.0.108", FAKE_HELP_MODE="current", EXPECT_SYNC_MODE="sync_session_off"), "1.0.108", "sync_session_off"),
             (dict(FAKE_VERSION="1.0.95", FAKE_HELP_MODE="legacy", EXPECT_SYNC_MODE="legacy_no_remote"), "1.0.95", "legacy_no_remote"),
             (dict(FAKE_VERSION="unknown-banner", FAKE_HELP_MODE="current", EXPECT_SYNC_MODE="sync_session_off"), "unknown-banner", "sync_session_off"),
+            (dict(FAKE_VERSION_LINE="unrecognized banner", FAKE_HELP_MODE="current", EXPECT_SYNC_MODE="sync_session_off"), "unknown", "sync_session_off"),
         ]:
             with self.subTest(ver=ver, sync_mode=sync_mode):
                 p = self.invoke(**env)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 latest = max(self.receipts.glob("copilot-run-*/receipt.json"), key=lambda q: q.stat().st_mtime_ns)
                 r = json.loads(latest.read_text())
+                self.assertEqual(r["schema_version"], 1)
+                self.assertEqual(r["output_transport"], "copilot_jsonl_1.0.95")
+                self.assertEqual(r["output_transport_format"], "copilot_jsonl")
                 self.assertEqual((r["outcome"], r["cli_version"], r["remote_sync_mode"]), ("proposal_recorded", ver, sync_mode))
+                self.assertEqual((r["effective_model"], r["effective_ai_lab"], r["effective_effort"], r["remaining_allowance"]), ("unknown",) * 4)
                 self.assertEqual(Path(r["proposal_path"]).read_bytes(), b"Proposal: rename the helper.")
+
+    def test_parse_cli_version_and_legacy_reader_contract(self):
+        self.assertEqual(worker.parse_cli_version(b"GitHub Copilot CLI 1.0.114.\nUpdate available\n"), "1.0.114")
+        self.assertEqual(worker.parse_cli_version(b"GitHub Copilot CLI 1.0.108.\n"), "1.0.108")
+        self.assertEqual(worker.parse_cli_version(b"GitHub Copilot CLI 1.0.95\n"), "1.0.95")
+        self.assertEqual(worker.parse_cli_version(b"other-tool 1.0.0\n"), "unknown")
+        self.assertEqual(worker.parse_cli_version(b""), "unknown")
+        p = self.invoke(FAKE_VERSION="1.0.114")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = self.receipt()
+        # Legacy schema_version 1 readers expect output_transport == "copilot_jsonl_1.0.95".
+        self.assertEqual(r["schema_version"], 1)
+        self.assertEqual(r["output_transport"], "copilot_jsonl_1.0.95")
+        # Current transport metadata is exposed additively alongside cli_version.
+        self.assertEqual((r["output_transport_format"], r["cli_version"], r["remote_sync_mode"]),
+                         ("copilot_jsonl", "1.0.114", "sync_session_off"))
 
     def test_explicitly_disabled_plugins_admitted(self):
         cases = [
