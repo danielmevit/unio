@@ -25973,6 +25973,7 @@ docs/ADAPTIVE-LEAD-EFFORT.md.
 """
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -25997,6 +25998,15 @@ STATE_KEYS = frozenset(
     'transport codex_binary fake_efforts goal_sha256 max_requests max_mappings '
     'provider_turns policy stopped waiting workers created_at updated_at '
     'thread_lifecycle'.split())
+OPTIONAL_STATE_KEYS = frozenset(('retirement',))
+RETIREMENT_DISPOSITION = 'retired_proved_inactive'
+RETIREMENT_KEYS = frozenset(
+    'retired_at reason disposition owner_cleared session_state generation '
+    'turns_completed turns_failed requests_recorded thread_id '
+    'thread_lifecycle proof'.split())
+PROOF_KEYS = frozenset(
+    'stopped owner_matched lease_free core_state active_turn active_workers '
+    'workers_total pending_wakeups'.split())
 # Control state written before contract 0532-FIRST-TURN-PERSISTENCE has no
 # lifecycle field; it stays readable as ``legacy`` (owned) or ``eager``
 # (in-process fake) without rewriting any historical receipt.
@@ -26067,11 +26077,78 @@ def _owner_path(root):
     return _state_dir(root) / 'owner.json'
 
 
+def _validate_reason(reason):
+    if not isinstance(reason, str) or '\x00' in reason:
+        raise Refusal('invalid retirement reason')
+    try:
+        encoded = reason.encode('utf-8')
+    except UnicodeError as exc:
+        raise Refusal('invalid retirement reason') from exc
+    if not reason.strip():
+        raise Refusal('retirement reason must be non-empty')
+    if len(encoded) > pe.REASON_BOUND:
+        raise Refusal('retirement reason bound exceeded (max %d UTF-8 bytes)'
+                      % pe.REASON_BOUND)
+    return reason
+
+
+def _validate_retirement(ret, doc):
+    def refuse():
+        raise Refusal('invalid lead session retirement record')
+
+    if not isinstance(ret, dict) or set(ret) != RETIREMENT_KEYS:
+        refuse()
+    if doc.get('stopped') is not True:
+        refuse()
+    if (not isinstance(ret.get('retired_at'), str)
+            or not ret['retired_at'] or '\x00' in ret['retired_at']
+            or len(ret['retired_at'].encode('utf-8', 'replace')) > 64):
+        refuse()
+    try:
+        _validate_reason(ret.get('reason'))
+    except Refusal:
+        refuse()
+    if ret.get('disposition') != RETIREMENT_DISPOSITION:
+        refuse()
+    if ret.get('owner_cleared') is not True:
+        refuse()
+    if ret.get('session_state') not in ('idle', 'terminal'):
+        refuse()
+    for key in ('generation', 'turns_completed', 'turns_failed',
+                'requests_recorded'):
+        val = ret.get(key)
+        if type(val) is not int or val < (1 if key == 'generation' else 0):
+            refuse()
+    tid = ret.get('thread_id')
+    if tid is not None and (not isinstance(tid, str) or not tid
+                            or '\x00' in tid
+                            or len(tid.encode('utf-8', 'replace')) > cx.ID_BOUND):
+        refuse()
+    if ret.get('thread_lifecycle') not in THREAD_LIFECYCLES:
+        refuse()
+    proof = ret.get('proof')
+    if not isinstance(proof, dict) or set(proof) != PROOF_KEYS:
+        refuse()
+    if (proof.get('stopped') is not True
+            or proof.get('owner_matched') is not True
+            or proof.get('lease_free') is not True
+            or proof.get('core_state') != ret['session_state']
+            or proof.get('active_turn') is not None
+            or proof.get('active_workers') != []
+            or type(proof.get('workers_total')) is not int
+            or proof['workers_total'] < 0
+            or type(proof.get('pending_wakeups')) is not int
+            or proof['pending_wakeups'] < 0):
+        refuse()
+
+
 def _validate_state(doc):
     def refuse():
         raise Refusal('invalid lead session control state')
 
-    if not isinstance(doc, dict) or set(doc) != STATE_KEYS:
+    if (not isinstance(doc, dict)
+            or not STATE_KEYS <= set(doc)
+            or not set(doc) <= (STATE_KEYS | OPTIONAL_STATE_KEYS)):
         refuse()
     for key in ('session_id', 'workspace', 'route', 'budget_label', 'model',
                 'baseline_effort', 'transport', 'goal_sha256',
@@ -26150,6 +26227,8 @@ def _validate_state(doc):
             refuse()
     if not isinstance(doc.get('policy'), dict):
         refuse()
+    if doc.get('retirement') is not None:
+        _validate_retirement(doc['retirement'], doc)
     return doc
 
 
@@ -26200,6 +26279,107 @@ def _load_owner(root):
 def _save_owner(root, session_id):
     ml._atomic_write(_owner_path(root),
                      json.dumps({'session_id': session_id}).encode('utf-8'))
+
+
+def _unlink_owner(root):
+    path = _owner_path(root)
+    if not os.path.lexists(path):
+        return
+    ml._read_owned_file(path, 4096)
+    try:
+        os.unlink(path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        raise Refusal('failed to clear retired workspace owner record') from exc
+
+
+def _inspect_lease(root):
+    """Read-only non-blocking inspection of coord/.locks/lead-session.lock.
+
+    Never creates directories or lock files and never signals any PID.
+    """
+    lease_path = Path(root) / 'coord' / '.locks' / 'lead-session.lock'
+    if not os.path.lexists(lease_path):
+        return {'exists': False, 'active': False, 'unsafe': None, 'meta': None}
+    try:
+        ml.safe_path(lease_path)
+    except ml.Refusal as exc:
+        return {'exists': True, 'active': True, 'unsafe': str(exc), 'meta': None}
+    try:
+        fd = os.open(lease_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        return {'exists': True, 'active': True, 'unsafe': str(exc), 'meta': None}
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.getuid() or st.st_size > 4096):
+            return {'exists': True, 'active': True,
+                    'unsafe': 'unsafe lead lease lock file', 'meta': None}
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            meta = None
+            try:
+                raw = os.read(fd, 4096)
+                if raw.strip():
+                    parsed = json.loads(raw.decode('utf-8'))
+                    if isinstance(parsed, dict):
+                        meta = {
+                            'pid': parsed.get('pid') if type(parsed.get('pid')) is int else None,
+                            'lead_agent': parsed.get('lead_agent') if isinstance(parsed.get('lead_agent'), str) else None,
+                            'group': parsed.get('group') if isinstance(parsed.get('group'), str) else None,
+                            'acquired_at': parsed.get('acquired_at') if isinstance(parsed.get('acquired_at'), (int, float)) else None,
+                        }
+            except (OSError, ValueError, UnicodeError):
+                meta = None
+            return {'exists': True, 'active': True, 'unsafe': None, 'meta': meta}
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return {'exists': True, 'active': False, 'unsafe': None, 'meta': None}
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _lease_guard(root):
+    """Fail-closed non-blocking check/guard on coord/.locks/lead-session.lock.
+
+    Reuses the exact owned lease lock without creating directories when absent
+    and without signalling any process.
+    """
+    locks_dir = Path(root) / 'coord' / '.locks'
+    lease_path = locks_dir / 'lead-session.lock'
+    if not os.path.lexists(lease_path):
+        if os.path.lexists(locks_dir):
+            ml.safe_path(locks_dir)
+        yield
+        return
+    ml.safe_path(lease_path)
+    try:
+        st = os.lstat(lease_path)
+    except OSError as exc:
+        raise Refusal('unsafe lead lease lock path') from exc
+    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+            or st.st_uid != os.getuid() or st.st_size > 4096):
+        raise Refusal('unsafe lead lease lock file')
+    try:
+        with lp.lead_session_guard(root):
+            yield
+    except lp.Refusal as exc:
+        raise Refusal('local managed lead process lease is active '
+                      '(coord/.locks/lead-session.lock held): %s' % exc) from exc
+
+
+def _require_not_retired(state):
+    if state.get('retirement') is not None:
+        raise Refusal('session %s is retired and historical; mutating '
+                      'controls are blocked' % state['session_id'])
 
 
 @contextlib.contextmanager
@@ -26891,11 +27071,23 @@ def _format_status_human(view, disp, state):
         effort_part = 'effort no active turn (policy %s%s%s)' % (
             policy_label, pending_str, last_str)
 
+    inact = view.get('inactivity') or {}
+    if view.get('retired'):
+        ret = view.get('retirement') or {}
+        inact_str = ', retired (reason: %s)' % ret.get('reason', '')
+    elif inact.get('retirable'):
+        inact_str = '; retirement: proved inactive (retirable)'
+    elif inact.get('missing_evidence'):
+        details = '; '.join(item['detail'] for item in inact['missing_evidence'])
+        inact_str = '; retirement blocked, missing evidence: %s' % details
+    else:
+        inact_str = ''
+
     return ('lead session %s: state %s, generation %d, %s, stopped %s, '
-            'waiting %s%s'
+            'waiting %s%s%s'
             % (state['session_id'], view['state'], view['generation'],
                effort_part, view['stopped'], _waiting_on_workers(state),
-               hist_str))
+               hist_str, inact_str))
 
 
 def _format_effort_show(disp, status):
@@ -26935,9 +27127,144 @@ def _format_effort_show(disp, status):
                 % (policy_label, ceiling, pending_str, last_str, hist_str))
 
 
+def _assess_inactivity(root, state, view, *, lease=None, owner_loaded=None):
+    """Assess whether the exact session is proved inactive without mutating state.
+
+    Zero provider calls, zero process signals. Treats a reachable local
+    process (coord/.locks/lead-session.lock) and an unproved remote turn
+    separately, and specifies which evidence is missing plus the narrower
+    supported action whenever inactivity cannot be proved.
+    """
+    sid = state['session_id']
+    if lease is None:
+        lease = _inspect_lease(root)
+    if owner_loaded is None:
+        try:
+            owner_doc = _load_owner(root)
+            owner_err = None
+        except Refusal as exc:
+            owner_doc = None
+            owner_err = str(exc)
+    else:
+        owner_doc, owner_err = owner_loaded
+
+    retired = state.get('retirement') is not None
+    lease_active = bool(lease.get('active'))
+    lease_meta = lease.get('meta') if lease_active else None
+    active_workers = [wid for wid, w in sorted(state['workers'].items())
+                      if w.get('state') != 'terminal']
+    turn = view.get('turn')
+    core_state = view.get('state')
+    provider_turn_id = _provider_turn_for(state, turn['turn_id']) if turn else None
+    unresolved_turn = None
+    if turn is not None or core_state in ('pending', 'running', 'outcome_unknown'):
+        unresolved_turn = {
+            'turn_id': turn['turn_id'] if turn else None,
+            'state': core_state,
+            'delivery': turn.get('delivery') if turn else None,
+            'provider_turn_id': provider_turn_id,
+        }
+
+    missing = []
+    if retired:
+        status = 'retired'
+        retirable = False
+        proved_inactive = True
+        narrower_action = None
+    else:
+        owner_matched = (owner_err is None and isinstance(owner_doc, dict)
+                         and owner_doc.get('session_id') == sid)
+        if owner_err is not None:
+            missing.append({
+                'code': 'owner_invalid',
+                'detail': 'workspace owner record is unreadable or invalid (%s)' % owner_err,
+                'supported_action': ('inspect coord/lead-effort/owner.json; do not '
+                                     'reset or force owner replacement'),
+            })
+        elif not owner_matched:
+            cur = owner_doc.get('session_id') if isinstance(owner_doc, dict) else None
+            detail = ('workspace owner mismatch: session is not the current '
+                      'workspace owner (current owner: %s)' % cur
+                      if cur else 'no current workspace owner record (owner.json absent)')
+            missing.append({
+                'code': 'not_current_owner',
+                'detail': detail,
+                'supported_action': ('unio lead-session status --session %s' % sid),
+            })
+        if lease_active:
+            detail = (lease['unsafe'] if lease.get('unsafe')
+                      else 'local managed lead lease (coord/.locks/lead-session.lock) is active')
+            missing.append({
+                'code': 'local_process_active',
+                'detail': detail,
+                'supported_action': ('wait for the active local managed lead command '
+                                     'to finish before stopping or retiring'),
+            })
+        if not state['stopped']:
+            missing.append({
+                'code': 'session_not_stopped',
+                'detail': 'session STOP is not set (stopped is False)',
+                'supported_action': 'unio lead-session stop --session %s' % sid,
+            })
+        if active_workers:
+            missing.append({
+                'code': 'active_workers',
+                'detail': ('registered worker(s) lack terminal receipts: %s'
+                           % ', '.join(active_workers)),
+                'supported_action': ('unio lead-session worker terminal <worker> --session %s'
+                                     % sid),
+            })
+        if unresolved_turn is not None:
+            tid = unresolved_turn['turn_id'] or 'Unknown'
+            if provider_turn_id is not None:
+                action = ('unio lead-session recover --session %s --interrupt' % sid
+                          if state['transport'] == 'owned'
+                          else 'release the held turn in the fake transport (no recover path)')
+                missing.append({
+                    'code': 'unresolved_provider_turn',
+                    'detail': ('terminal receipt missing for acknowledged turn %s '
+                               '(provider turn %s, session state %s; local lease '
+                               'free does not prove remote completion)'
+                               % (tid, provider_turn_id, core_state)),
+                    'supported_action': action,
+                })
+            else:
+                missing.append({
+                    'code': 'unacknowledged_turn_lost_receipt',
+                    'detail': ('provider turn id and terminal receipt missing for '
+                               'unacknowledged turn %s (session state %s, delivery %s; '
+                               'local lease free does not prove remote inactivity)'
+                               % (tid, core_state, unresolved_turn['delivery'])),
+                    'supported_action': ('keep owner state for inspection (`unio lead-session '
+                                         'status --session %s`, `output --session %s`); '
+                                         '`recover` cannot reconcile an unacknowledged turn'
+                                         % (sid, sid)),
+                })
+
+        retirable = not missing
+        proved_inactive = retirable
+        status = 'proved_inactive' if retirable else 'not_proved_inactive'
+        narrower_action = missing[0]['supported_action'] if missing else None
+
+    return {
+        'status': status,
+        'retirable': retirable,
+        'proved_inactive': proved_inactive,
+        'local_process_active': lease_active,
+        'lease_pid': lease_meta.get('pid') if lease_meta else None,
+        'stopped': bool(state['stopped']),
+        'active_workers': active_workers,
+        'unresolved_turn': unresolved_turn,
+        'missing_evidence': missing,
+        'narrower_action': narrower_action,
+    }
+
+
 def _session_view(root, state, session, bridge, policy):
     view = session.status(session_id=state['session_id'])
     effort_disp = _compute_effort_display(view, policy, state)
+    inactivity = _assess_inactivity(root, state, view)
+    ret = state.get('retirement')
     return {
         'session_id': state['session_id'],
         'workspace': state['workspace'],
@@ -26965,6 +27292,9 @@ def _session_view(root, state, session, bridge, policy):
         'goal_sha256': state['goal_sha256'],
         'created_at': state['created_at'], 'updated_at': state['updated_at'],
         'historical': _historical(root, state['session_id']),
+        'retired': ret is not None,
+        'retirement': dict(ret) if ret is not None else None,
+        'inactivity': inactivity,
         'effective': 'Unknown',
         'caution': CAUTION,
     }
@@ -27583,6 +27913,7 @@ def _cmd_run_owned(root, state, args, text):
 
 def _cmd_run(root, args):
     state = _load_state(root, args.session)
+    _require_not_retired(state)
     _require_owner(root, args.session)
     if state['stopped']:
         raise Refusal('lead session stopped: new turns are blocked')
@@ -27683,6 +28014,7 @@ def _cmd_recover(root, args):
     6 when it stays Unknown/in progress.
     """
     state = _load_state(root, args.session)
+    _require_not_retired(state)
     _require_owner(root, args.session)
     if state['transport'] != 'owned':
         raise Refusal('recover is supported only on the owned transport')
@@ -27698,10 +28030,14 @@ def _cmd_recover(root, args):
         turn_id = view['turn']['turn_id']
         provider_turn = _provider_turn_for(state, turn_id)
         if provider_turn is None:
-            raise Refusal('active turn has no proven provider turn id '
-                          '(unacknowledged): it can never be reconciled, '
-                          'interrupted or resent; stop this session and '
-                          'start a new one')
+            raise Refusal('active turn %s has no proven provider turn id '
+                          '(unacknowledged; missing evidence: provider_turn_id '
+                          'and terminal receipt; local lease absence does not '
+                          'prove remote inactivity): it can never be '
+                          'reconciled, interrupted or resent; stop this '
+                          'session (`unio lead-session stop --session %s`) and '
+                          'inspect with `status`/`output` before starting a new '
+                          'one' % (turn_id, state['session_id']))
         conn = cx.OwnedCodexConnection(state['codex_binary'], cwd=str(root))
         try:
             conn.initialize()
@@ -27726,14 +28062,35 @@ def _cmd_recover(root, args):
                     args.drain)
             view = session.status(session_id=state['session_id'])
             turn_status = _turn_terminal_status(view, turn_id)
+            missing_evidence = []
             if turn_status is not None:
                 outcome, code = 'reconciled', 0
             elif before is None:
                 outcome, code = 'provider_does_not_report_turn', 6
+                missing_evidence.append(
+                    'provider thread/read did not report a terminal status for '
+                    'provider turn %s on thread %s'
+                    % (provider_turn, state['thread_id']))
             elif interrupt is None:
                 outcome, code = 'still_in_progress', 6
+                missing_evidence.append(
+                    'provider thread/read still reports provider turn %s as %s '
+                    '(no terminal receipt)' % (provider_turn, before))
             else:
                 outcome, code = 'interrupt_unconfirmed', 6
+                if interrupt.get('error'):
+                    missing_evidence.append(
+                        'turn/interrupt did not produce a terminal receipt for '
+                        'provider turn %s (%s)'
+                        % (provider_turn, interrupt['error']))
+                else:
+                    missing_evidence.append(
+                        'turn/interrupt acknowledged without a terminal event or '
+                        'terminal thread/read status for provider turn %s '
+                        '(provider status: %s)'
+                        % (provider_turn, interrupt.get('provider_status')))
+            inactivity = _assess_inactivity(root, state, view,
+                                            lease={'active': False})
             payload = {
                 'session_id': state['session_id'], 'turn_id': turn_id,
                 'provider_turn_id': provider_turn,
@@ -27741,17 +28098,22 @@ def _cmd_recover(root, args):
                 'provider_status_before': before, 'turn_status': turn_status,
                 'outcome': outcome, 'interrupt': interrupt,
                 'turn_starts': 0, 'provider_exited': conn.exited,
+                'missing_evidence': missing_evidence,
+                'inactivity': inactivity,
                 'note': ('no turn was started or resent; an unresolved turn '
-                         'stays active (Unknown); rerun with --interrupt to '
-                         'request turn/interrupt for this exact turn'
+                         'stays active (Unknown); missing evidence: %s; rerun '
+                         'with --interrupt to request turn/interrupt for this '
+                         'exact turn' % '; '.join(missing_evidence)
                          if code else 'provider terminal recorded'),
                 'effective': 'Unknown', 'caution': CAUTION,
             }
             if conn.exited:
                 payload['stderr_tail'] = conn.stderr_tail()
+            missing_note = ('; missing evidence: ' + '; '.join(missing_evidence)
+                            if missing_evidence else '')
             _emit(args, payload, 'recover %s: %s (provider status before %s, '
-                                 'turn status %s)'
-                  % (turn_id, outcome, before, turn_status))
+                                 'turn status %s)%s'
+                  % (turn_id, outcome, before, turn_status, missing_note))
             return code
         finally:
             conn.close()
@@ -27786,6 +28148,7 @@ def _cmd_effort(root, args):
     with _control_guard(root, args.session):
         _require_owner(root, args.session)
         state = _load_state(root, args.session)
+        _require_not_retired(state)
         session, bridge, rpc, policy, wrapper = _open(root, state)
         if args.control == 'auto':
             policy.set_auto(args.reason)
@@ -27813,6 +28176,7 @@ def _cmd_worker(root, args):
     with _control_guard(root, args.session):
         _require_owner(root, args.session)
         state = _load_state(root, args.session)
+        _require_not_retired(state)
         session, bridge, rpc, policy, wrapper = _open(root, state)
         if args.control == 'register':
             if not ml.LABEL.fullmatch(args.worker):
@@ -27860,6 +28224,7 @@ def _cmd_stop(root, args):
     with _control_guard(root, args.session):
         _require_owner(root, args.session)
         state = _load_state(root, args.session)
+        _require_not_retired(state)
         session, bridge, rpc, policy, wrapper = _open(root, state)
         state['stopped'] = True
         _persist(root, state, policy, bridge, session)
@@ -27872,6 +28237,109 @@ def _cmd_stop(root, args):
         }
         _emit(args, payload, 'lead session stopped: new turns are blocked; '
                               'workers keep running; no automatic resume')
+    return 0
+
+
+def _cmd_retire(root, args):
+    """Explicitly retire an exact proved-inactive managed lead session.
+
+    Reuses the exact owner record, owned lease lock, per-session control
+    lock, terminal receipts and core history. Zero provider calls, zero
+    process signals and no new session creation. Refuses on any live,
+    active-worker, unacknowledged/lost-receipt, unresolved-turn, invalid,
+    or conflicting owner state; repeated identical disposition is safe.
+    """
+    sid = args.session
+    if not isinstance(sid, str) or not ml.SESSION_ID.fullmatch(sid):
+        raise Refusal('invalid session id')
+    reason = _validate_reason(args.reason)
+    with _lease_guard(root):
+        with _owner_guard(root):
+            try:
+                owner = _load_owner(root)
+            except Refusal:
+                raise
+            with _control_guard(root, sid):
+                state = _load_state(root, sid)
+                session, bridge, rpc, policy, wrapper = _open(root, state)
+                view = session.status(session_id=sid)
+                existing = state.get('retirement')
+                already_retired = existing is not None
+                if already_retired:
+                    if existing['reason'] != reason:
+                        raise Refusal(
+                            'session %s is already retired with a different '
+                            'reason (%r); keeping existing disposition'
+                            % (sid, existing['reason']))
+                    if isinstance(owner, dict) and owner.get('session_id') == sid:
+                        _unlink_owner(root)
+                else:
+                    inactivity = _assess_inactivity(
+                        root, state, view,
+                        lease={'active': False, 'meta': None},
+                        owner_loaded=(owner, None))
+                    if not inactivity['retirable']:
+                        details = '; '.join(
+                            item['detail']
+                            for item in inactivity['missing_evidence'])
+                        action = inactivity['narrower_action']
+                        raise Refusal(
+                            'cannot retire session %s: missing evidence: %s; '
+                            'narrower supported action: %s'
+                            % (sid, details, action))
+                    retirement = {
+                        'retired_at': _now(),
+                        'reason': reason,
+                        'disposition': RETIREMENT_DISPOSITION,
+                        'owner_cleared': True,
+                        'session_state': view['state'],
+                        'generation': view['generation'],
+                        'turns_completed': view['turns_completed'],
+                        'turns_failed': view['turns_failed'],
+                        'requests_recorded': view['requests_recorded'],
+                        'thread_id': state['thread_id'],
+                        'thread_lifecycle': state['thread_lifecycle'],
+                        'proof': {
+                            'stopped': True,
+                            'owner_matched': True,
+                            'lease_free': True,
+                            'core_state': view['state'],
+                            'active_turn': None,
+                            'active_workers': [],
+                            'workers_total': len(state['workers']),
+                            'pending_wakeups': policy.pending_wakeups(),
+                        },
+                    }
+                    state['retirement'] = retirement
+                    _save_state(root, state)
+                    _unlink_owner(root)
+                inactivity = _assess_inactivity(
+                    root, state, view, lease={'active': False, 'meta': None})
+                payload = {
+                    'session_id': sid,
+                    'retired': True,
+                    'already_retired': already_retired,
+                    'idempotent_replay': already_retired,
+                    'historical': _historical(root, sid),
+                    'stopped': state['stopped'],
+                    'project_stop_active': lp.is_project_stop_active(root),
+                    'state': view['state'],
+                    'generation': view['generation'],
+                    'thread_id': state['thread_id'],
+                    'thread_lifecycle': state['thread_lifecycle'],
+                    'turns_completed': view['turns_completed'],
+                    'turns_failed': view['turns_failed'],
+                    'requests_recorded': view['requests_recorded'],
+                    'retirement': dict(state['retirement']),
+                    'inactivity': inactivity,
+                    'effective': 'Unknown',
+                    'caution': CAUTION,
+                }
+                suffix = (' (already retired; identical disposition)'
+                          if already_retired else '')
+                _emit(args, payload,
+                      'lead session retired: %s (state %s, reason: %s)%s'
+                      % (sid, view['state'], reason, suffix))
     return 0
 
 
@@ -28001,6 +28469,17 @@ def build_parser():
                                       'killing workers; never auto-resumes')
     stop.add_argument('--session', default=None)
     stop.add_argument('--json', action='store_true')
+
+    retire = sub.add_parser(
+        'retire',
+        help='explicitly retire an exact proved-inactive managed lead session '
+             'without creating a new session (zero provider calls; keeps '
+             'history, evidence and STOP)')
+    retire.add_argument('--session', required=True,
+                        help='exact managed lead session id to retire')
+    retire.add_argument('--reason', required=True,
+                        help='bounded non-empty retirement reason (1..256 UTF-8 bytes)')
+    retire.add_argument('--json', action='store_true')
 
     output = sub.add_parser('output', help='read the bounded output journal')
     output.add_argument('--after', type=int, default=0)
@@ -28154,6 +28633,8 @@ def main(argv=None):
         return _cmd_worker(root, args)
     if args.command == 'stop':
         return _cmd_stop(root, args)
+    if args.command == 'retire':
+        return _cmd_retire(root, args)
     if args.command == 'output':
         return _cmd_output(root, args)
     if args.command == 'attach':
@@ -31453,6 +31934,7 @@ unio lead-session status [--json]
 unio lead-session effort show|auto|manual low|xhigh|request low|xhigh [--reason R]
 unio lead-session worker register ID|wait|terminal ID [--json]
 unio lead-session stop [--json]
+unio lead-session retire --session ID --reason TEXT [--json]
 unio lead-session output [--after N] [--limit N] [--json]
 # existing-session attach (experimental). NOTE the nesting: the command
 # is `lead-session attach`; its `attach` subcommand performs the INITIAL
@@ -31637,6 +32119,25 @@ contradicting activity) is never restored.
   review wakeup. Duplicate terminal events for the same worker refuse.
 - `stop` sets STOP. Workers keep running; new turns refuse; there is no
   automatic or manual resume in this slice.
+- `retire --session ID --reason TEXT` explicitly retires an exact
+  proved-inactive session without starting a new session (zero provider
+  calls, zero process signals, no force/override option). It reuses the
+  recorded `coord/lead-effort/owner.json`, `coord/.locks/lead-session.lock`,
+  `coord/lead-effort/owner.lock`, `coord/lead-effort/<session>.lock`,
+  worker terminal receipts, and core turn state: retirement succeeds only
+  when the session is the current owner, the owned lease is free, session
+  `stopped` is true, every registered worker has a terminal receipt, and
+  no turn is `pending`, `running`, or `outcome_unknown`. `status` and
+  `recover` report which evidence is missing and the narrower supported
+  action whenever inactivity cannot be proved (treating an active local
+  lease and an unproved remote/unacknowledged turn separately).
+  Retiring clears `owner.json` while keeping `<session>.json`,
+  `coord/sessions/<session>.json`/`.jsonl` (conversation, partial output,
+  control choices, `Unknown` outcomes), session `stopped`, `coord/STOP`,
+  and account mappings intact; the historical session remains readable via
+  `--session`, and repeated identical `retire` calls are idempotent.
+  A later `start` follows normal owner, budget, and STOP checks. Event-driven
+  AUTO, Ocy, rollout, and desktop remain separate.
 - `recover` reconciles, and with `--interrupt` interrupts, one proven
   stale turn on the same thread (see below).
 - `output` reads the bounded ordered journal with explicit gap and
@@ -54088,11 +54589,12 @@ _unio() {
       esac;;
     lead-session)
       case "$COMP_CWORD:${COMP_WORDS[2]}" in
-        2:*) COMPREPLY=( $(compgen -W "start run recover status effort worker stop output" -- "$cur") );;
+        2:*) COMPREPLY=( $(compgen -W "start run recover status effort worker stop retire output" -- "$cur") );;
         3:start) COMPREPLY=( $(compgen -W "--goal --model --route --budget-label --workspace --ceiling --effort --transport --codex-binary --max-requests --max-mappings --json" -- "$cur") );;
         3:run) COMPREPLY=( $(compgen -W "--file --request-id --kind --reason --turn-wait --interrupt-drain --session --json" -- "$cur") );;
         3:recover) COMPREPLY=( $(compgen -W "--interrupt --drain --session --json" -- "$cur") );;
         3:status|3:stop) COMPREPLY=( $(compgen -W "--session --json" -- "$cur") );;
+        3:retire) COMPREPLY=( $(compgen -W "--session --reason --json" -- "$cur") );;
         3:output) COMPREPLY=( $(compgen -W "--after --limit --session --json" -- "$cur") );;
         3:effort) COMPREPLY=( $(compgen -W "show auto manual request" -- "$cur") );;
         3:worker) COMPREPLY=( $(compgen -W "register wait terminal" -- "$cur") );;

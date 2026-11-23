@@ -75,6 +75,7 @@ unio lead-session status [--json]
 unio lead-session effort show|auto|manual low|xhigh|request low|xhigh [--reason R]
 unio lead-session worker register ID|wait|terminal ID [--json]
 unio lead-session stop [--json]
+unio lead-session retire --session ID --reason TEXT [--json]
 unio lead-session output [--after N] [--limit N] [--json]
 # existing-session attach (experimental). NOTE the nesting: the command
 # is `lead-session attach`; its `attach` subcommand performs the INITIAL
@@ -259,6 +260,25 @@ contradicting activity) is never restored.
   review wakeup. Duplicate terminal events for the same worker refuse.
 - `stop` sets STOP. Workers keep running; new turns refuse; there is no
   automatic or manual resume in this slice.
+- `retire --session ID --reason TEXT` explicitly retires an exact
+  proved-inactive session without starting a new session (zero provider
+  calls, zero process signals, no force/override option). It reuses the
+  recorded `coord/lead-effort/owner.json`, `coord/.locks/lead-session.lock`,
+  `coord/lead-effort/owner.lock`, `coord/lead-effort/<session>.lock`,
+  worker terminal receipts, and core turn state: retirement succeeds only
+  when the session is the current owner, the owned lease is free, session
+  `stopped` is true, every registered worker has a terminal receipt, and
+  no turn is `pending`, `running`, or `outcome_unknown`. `status` and
+  `recover` report which evidence is missing and the narrower supported
+  action whenever inactivity cannot be proved (treating an active local
+  lease and an unproved remote/unacknowledged turn separately).
+  Retiring clears `owner.json` while keeping `<session>.json`,
+  `coord/sessions/<session>.json`/`.jsonl` (conversation, partial output,
+  control choices, `Unknown` outcomes), session `stopped`, `coord/STOP`,
+  and account mappings intact; the historical session remains readable via
+  `--session`, and repeated identical `retire` calls are idempotent.
+  A later `start` follows normal owner, budget, and STOP checks. Event-driven
+  AUTO, Ocy, rollout, and desktop remain separate.
 - `recover` reconciles, and with `--interrupt` interrupts, one proven
   stale turn on the same thread (see below).
 - `output` reads the bounded ordered journal with explicit gap and
