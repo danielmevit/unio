@@ -173,6 +173,8 @@ cx = _load_module('unio_lead_session_codex', 'lead-session-codex.py')
 lp = _load_module('unio_lead_session_policy', 'lead-session-policy.py')
 at = _load_module('unio_lead_session_attach', 'lead-session-attach.py')
 at.bind(ml, pe, lp, cx)
+au = _load_module('unio_lead_session_auto', 'lead-session-auto.py')
+au.bind(ml, pe, lp, cx, at)
 
 
 def _now():
@@ -2155,6 +2157,84 @@ def build_parser():
                             help='bounded per-RPC timeout in seconds '
                                  '0.5..60 (default 8)')
 
+    auto = sub.add_parser(
+        'auto', help='optional automatic effort controller for the SAME '
+                     'attached existing thread (0534, experimental): the '
+                     'owner-opt-in background observer that drives the '
+                     'requested low/xhigh of the already-attached thread '
+                     'without per-turn phase commands (start/status/stop/'
+                     'manual/resume)')
+    auto_sub = auto.add_subparsers(dest='control', required=True)
+    for name, help_text in (
+            ('start', 'start the automatic controller for one attached '
+                      'thread at an IDLE exact-session boundary (the '
+                      'opt-in; zero settings calls at start)'),
+            ('status', 'local-only controller view; zero connections'),
+            ('stop', 'stop ONLY the controller\'s own observer process '
+                     'group; the daemon, TUI and attach record are never '
+                     'touched'),
+            ('manual', 'owner manual override: suspend automatic '
+                       'mutations; with --effort apply one concrete '
+                       'future-turn level (the owner keeps final '
+                       'control)'),
+            ('resume', 'owner authority to resume automatic mutations '
+                       '(never a retroactive delivery claim)')):
+        sub_parser = auto_sub.add_parser(name, help=help_text)
+        if name in ('start',):
+            sub_parser.add_argument('--thread-id', default=None,
+                                    help='the exact attached native thread '
+                                         'id (required when no attach '
+                                         'record exists)')
+            sub_parser.add_argument('--ceiling', default=pe.DEFAULT_CEILING,
+                                    help='promised ceiling honored by all '
+                                         'automatic signals (low or xhigh; '
+                                         'stored with the attach record; '
+                                         'default xhigh; only used when '
+                                         'this start creates the attach '
+                                         'record)')
+        elif name in ('manual', 'resume', 'stop', 'status'):
+            sub_parser.add_argument('--thread-id', default=None,
+                                    help='optional when only one controller '
+                                         'record exists')
+        if name == 'manual':
+            sub_parser.add_argument('--effort', default=None,
+                                    help='optional concrete low or xhigh '
+                                         'for future turns; also pins '
+                                         'automatic selection off')
+        sub_parser.add_argument('--reason', default=None)
+        if name in ('start',):
+            sub_parser.add_argument('--poll-interval',
+                                    default=au.POLL_INTERVAL_DEFAULT,
+                                    type=float,
+                                    help='observer poll interval in '
+                                         'seconds (default %.0f)'
+                                         % au.POLL_INTERVAL_DEFAULT)
+            sub_parser.add_argument('--quiet-polls',
+                                    default=au.QUIET_POLLS_DEFAULT, type=int,
+                                    help='consecutive quiet idle polls '
+                                         'before a LOW wait boundary '
+                                         '(default %d)'
+                                         % au.QUIET_POLLS_DEFAULT)
+            sub_parser.add_argument('--dwell', default=au.DWELL_DEFAULT,
+                                    type=float,
+                                    help='minimum seconds between mutating '
+                                         'settings attempts (default %.0f)'
+                                         % au.DWELL_DEFAULT)
+        if name in ('start', 'manual'):
+            sub_parser.add_argument('--codex-binary', default=None,
+                                    help='codex binary for the attach '
+                                         'transport (only used when this '
+                                         'start creates the attach record; '
+                                         'later the persisted selection is '
+                                         're-used)')
+            sub_parser.add_argument('--sock', default=None,
+                                    help='explicit control socket path')
+            sub_parser.add_argument('--rpc-timeout', type=float,
+                                    default=None,
+                                    help='bounded per-RPC timeout 0.5..60 '
+                                         '(default 8)')
+        sub_parser.add_argument('--json', action='store_true')
+
     attach = sub.add_parser(
         'attach', help='existing-session attach: read-only inspect plus '
                        'explicit attach/status/phase/manual/auto/detach '
@@ -2287,6 +2367,8 @@ def main(argv=None):
         return _cmd_stop(root, args)
     if args.command == 'output':
         return _cmd_output(root, args)
+    if args.command == 'auto':
+        return au.run(root, args)
     if args.command == 'attach':
         return at.run(root, args)
     raise Refusal('unknown command: ' + str(args.command))

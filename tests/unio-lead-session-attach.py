@@ -274,6 +274,24 @@ def main():
                 'reasoningEffort': effort,
                 'model': behavior().get('read_model', MODEL),
                 'turns': []}}})
+        elif method == 'thread/turns/list':
+            if behavior().get('turns_malformed'):
+                reply({'id': request_id, 'result': {'data': [{'id': 'x'}]}})
+                continue
+            if behavior().get('turns_with_items'):
+                reply({'id': request_id, 'result': {'data': [{
+                    'id': 't1', 'status': 'inProgress',
+                    'items': [{'type': 'agent_message'}]}]}})
+                continue
+            turn = behavior().get('turn')
+            data = [] if turn is None else [turn]
+            reply({'id': request_id, 'result': {'data': data,
+                                                 'nextCursor': None}})
+        elif method == 'feature/list':
+            features = behavior().get('features', [{
+                'name': 'step_model_switching', 'enabled': False,
+                'stage': 'underDevelopment'}])
+            reply({'id': request_id, 'result': {'features': features}})
         elif method == 'thread/settings/update':
             mode = behavior().get('settings', 'ok')
             if mode == 'silence':
@@ -1868,9 +1886,83 @@ def run_suite(base):
           'signalled', flush=True)
 
 
+def run_transport_additions(base):
+    """The additive 0534 surface: read_latest_turn, feature_probe, the
+    'auto' journal source — metadata-only, read-only, no history absorbed."""
+    ws = Workspace(base)
+    print('additive 0534 transport operations (metadata-only, read-only)',
+          flush=True)
+    conn = at.AttachConnection(str(ws.binary), rpc_timeout=3.0)
+    try:
+        conn.initialize()
+        # no turns yet
+        assert conn.read_latest_turn(THREAD) is None
+        # one metadata-only turn
+        ws.behavior({'turn': {'id': 't1', 'status': 'inProgress',
+                              'startedAt': 1, 'durationMs': 5}})
+        turn = conn.read_latest_turn(THREAD)
+        assert turn == {'id': 't1', 'status': 'inProgress', 'started_at': 1,
+                        'completed_at': None, 'duration_ms': 5}, turn
+        calls = [rec for rec in ws.wire() if rec.get('event') == 'rpc'
+                 and rec.get('method') == 'thread/turns/list']
+        assert calls and all(rec['params'] == {'threadId': THREAD, 'limit': 1,
+                                                'sortDirection': 'desc',
+                                                'itemsView': 'notLoaded'}
+                             for rec in calls), calls
+        print('  ok    read_latest_turn returns bounded turn metadata only '
+              'and always requests itemsView notLoaded with limit 1', flush=True)
+        # an items payload refuses (history is never absorbed)
+        ws.behavior({'turns_with_items': True})
+        try:
+            conn.read_latest_turn(THREAD)
+            raise AssertionError('items payload must refuse')
+        except at.Refusal as exc:
+            assert 'items' in str(exc), exc
+        ws.behavior({'turns_malformed': True})
+        try:
+            conn.read_latest_turn(THREAD)
+            raise AssertionError('malformed turn must refuse')
+        except at.Refusal as exc:
+            assert 'invalid turn' in str(exc), exc
+        ws.behavior({})
+        print('  ok    a malformed page or an items payload refuses; '
+              'history is never absorbed', flush=True)
+        # the read-only feature probe
+        feature = conn.feature_probe()
+        assert feature['scope'] == 'server' and feature['state'] == 'disabled'
+        assert 'underDevelopment' in feature['stage']
+        thread_feature = conn.feature_probe(THREAD)
+        assert thread_feature['scope'] == 'thread'
+        assert thread_feature['state'] == 'disabled'
+        ws.behavior({'features': [{'name': 'other', 'enabled': True,
+                                   'stage': 'stable'}]})
+        assert conn.feature_probe()['state'] == 'unknown'
+        ws.behavior({})
+        print('  ok    feature_probe is read-only and reports the '
+              'step_model_switching entry (or unknown), never toggles',
+              flush=True)
+        names = {rec.get('method') for rec in ws.wire()
+                 if rec.get('event') == 'rpc'}
+        assert 'experimentalFeature/enablement/set' not in names
+    finally:
+        conn.close()
+    # the 'auto' source is accepted by the unchanged journal validator
+    assert 'auto' in at.SOURCES
+    at._journal_append(Path(ws.root), THREAD, {
+        'v': at.JOURNAL_VERSION, 'kind': 'intent', 'attempt': 1,
+        'at': '2026-11-23T00:00:00Z', 'thread_id': THREAD, 'source': 'auto',
+        'requested': 'low', 'reason': 'auto: quiet_wait'})
+    entries = ws.journal_entries()
+    assert entries and entries[0]['source'] == 'auto'
+    assert at._journal_next_attempt(Path(ws.root), THREAD) == 2
+    print('  ok    the auto source journals through the same unchanged '
+          'attempt journal; old sources stay valid', flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='lead-attach-') as base:
         run_suite(base)
+        run_transport_additions(base)
     print()
     print('all existing-session attach checks passed')
 
