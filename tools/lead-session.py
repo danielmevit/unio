@@ -2305,6 +2305,10 @@ def _cmd_recover(root, args):
                         'terminal thread/read status for provider turn %s '
                         '(provider status: %s)'
                         % (provider_turn, interrupt.get('provider_status')))
+            housekeeping = None
+            if turn_status == 'completed':
+                housekeeping = _clear_waiting_after_completion(
+                    root, state['session_id'])
             inactivity = _assess_inactivity(root, state, view,
                                             lease={'active': False})
             payload = {
@@ -2325,11 +2329,15 @@ def _cmd_recover(root, args):
             }
             if conn.exited:
                 payload['stderr_tail'] = conn.stderr_tail()
+            if housekeeping:
+                payload['warning'] = housekeeping
             missing_note = ('; missing evidence: ' + '; '.join(missing_evidence)
                             if missing_evidence else '')
+            warning_note = ('; warning: ' + housekeeping) if housekeeping else ''
             _emit(args, payload, 'recover %s: %s (provider status before %s, '
-                                 'turn status %s)%s'
-                  % (turn_id, outcome, before, turn_status, missing_note))
+                                 'turn status %s)%s%s'
+                  % (turn_id, outcome, before, turn_status, missing_note,
+                     warning_note))
             return code
         finally:
             conn.close()
@@ -2401,6 +2409,11 @@ def _cmd_worker(root, args):
                 raise Refusal('worker already registered: ' + args.worker)
             if len(state['workers']) >= MAX_WORKERS:
                 raise Refusal('worker registry bound exceeded')
+            # Clear an obsolete persisted waiting flag (every prior worker is
+            # terminal and no wakeup remains) so registration alone without
+            # `worker wait` never resurrects stale waiting intent.
+            if state['waiting'] and not _waiting_on_workers(state):
+                state['waiting'] = False
             state['workers'][args.worker] = {'state': 'registered',
                                             'updated_at': _now()}
             human = 'worker registered: ' + args.worker
@@ -2428,7 +2441,7 @@ def _cmd_worker(root, args):
             'worker': getattr(args, 'worker', None),
             'workers': {wid: dict(w) for wid, w in
                         state['workers'].items()},
-            'waiting': state['waiting'],
+            'waiting': _waiting_on_workers(state),
             'pending_wakeups': policy.pending_wakeups(),
             'stopped': state['stopped'], 'effective': 'Unknown',
         }

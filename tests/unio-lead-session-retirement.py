@@ -850,6 +850,62 @@ def run_suite(base):
     print('ok dirsync failure after unlink never claims durable owner '
           'clearance; status and retry keep owner_cleared=false', flush=True)
 
+    # 10. Same-thread recover that OBSERVES a completed turn runs exactly the
+    #     stale-wait cleanup after the observed completion: a persisted stale
+    #     `waiting` flag (left by cleanup contention) is cleared, the
+    #     reconciled result stays exit 0 without a warning, and recover sends
+    #     zero new turns (no turn/start, no resend).
+    ws = RetirementWorkspace(base)
+    sid = ws.start()['session_id']
+    ws.worker('register', 'w1')
+    ws.worker('wait')
+    ws.worker('terminal', 'w1')
+    ws.run('r1', 'review w1 outcome\n')
+    state_path = ws.control_state_path(sid)
+    doc = json.loads(state_path.read_text())
+    assert doc['waiting'] is False
+    # Reproduce the exact stale persisted waiting flag left by contention.
+    doc['waiting'] = True
+    fd = os.open(state_path, os.O_WRONLY | os.O_TRUNC)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(doc, stream)
+    os.chmod(state_path, 0o600)
+    assert ws.status()['waiting'] is False  # truthful dynamic view
+    # One proven turn stays unresolved locally ...
+    ws.set_behavior('hold', interrupt='silent')
+    held, held_code = ws.run_exit('r2', 'held turn never observed\n',
+                                  '--turn-wait', '1', '--interrupt-drain', '1')
+    assert held_code == 6 and held['delivery'] == 'unknown'
+    provider_turn = held['interrupt']['provider_turn_id']
+    # ... while the provider's own durable thread state reports it completed.
+    fake = json.loads(ws.state_path.read_text())
+    flipped = 0
+    for thread in fake['threads'].values():
+        for turn in thread['turns']:
+            if turn['id'] == provider_turn and turn['status'] == 'inProgress':
+                turn['status'] = 'completed'
+                flipped += 1
+    assert flipped == 1
+    tmp = ws.state_path.with_name(ws.state_path.name + '.tmp')
+    tmp.write_text(json.dumps(fake))
+    os.replace(tmp, ws.state_path)
+    before_starts = len(ws.turn_starts())
+    rec, rec_text, rec_code = invoke(
+        ['--project', str(ws.root), 'recover', '--session', sid,
+         '--drain', '2', '--json'])
+    assert rec_code == 0 and rec['outcome'] == 'reconciled'
+    assert rec['turn_status'] == 'completed' and rec['missing_evidence'] == []
+    assert rec['turn_starts'] == 0
+    assert len(ws.turn_starts()) == before_starts  # zero new turns
+    assert 'warning' not in rec  # lock free: cleanup succeeded silently
+    assert 'reconciled' in rec_text and 'missing evidence' not in rec_text
+    assert json.loads(state_path.read_text())['waiting'] is False
+    assert ws.status()['waiting'] is False
+    view = ws.status()
+    assert view['state'] == 'terminal' and view['last_turn']['status'] == 'completed'
+    print('ok same-thread recover of an observed completed turn clears the '
+          'stale wait with zero new turns', flush=True)
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix='lead-retire-') as base:

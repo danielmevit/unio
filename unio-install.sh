@@ -28174,6 +28174,10 @@ def _cmd_recover(root, args):
                         'terminal thread/read status for provider turn %s '
                         '(provider status: %s)'
                         % (provider_turn, interrupt.get('provider_status')))
+            housekeeping = None
+            if turn_status == 'completed':
+                housekeeping = _clear_waiting_after_completion(
+                    root, state['session_id'])
             inactivity = _assess_inactivity(root, state, view,
                                             lease={'active': False})
             payload = {
@@ -28194,11 +28198,15 @@ def _cmd_recover(root, args):
             }
             if conn.exited:
                 payload['stderr_tail'] = conn.stderr_tail()
+            if housekeeping:
+                payload['warning'] = housekeeping
             missing_note = ('; missing evidence: ' + '; '.join(missing_evidence)
                             if missing_evidence else '')
+            warning_note = ('; warning: ' + housekeeping) if housekeeping else ''
             _emit(args, payload, 'recover %s: %s (provider status before %s, '
-                                 'turn status %s)%s'
-                  % (turn_id, outcome, before, turn_status, missing_note))
+                                 'turn status %s)%s%s'
+                  % (turn_id, outcome, before, turn_status, missing_note,
+                     warning_note))
             return code
         finally:
             conn.close()
@@ -28270,6 +28278,11 @@ def _cmd_worker(root, args):
                 raise Refusal('worker already registered: ' + args.worker)
             if len(state['workers']) >= MAX_WORKERS:
                 raise Refusal('worker registry bound exceeded')
+            # Clear an obsolete persisted waiting flag (every prior worker is
+            # terminal and no wakeup remains) so registration alone without
+            # `worker wait` never resurrects stale waiting intent.
+            if state['waiting'] and not _waiting_on_workers(state):
+                state['waiting'] = False
             state['workers'][args.worker] = {'state': 'registered',
                                             'updated_at': _now()}
             human = 'worker registered: ' + args.worker
@@ -28297,7 +28310,7 @@ def _cmd_worker(root, args):
             'worker': getattr(args, 'worker', None),
             'workers': {wid: dict(w) for wid, w in
                         state['workers'].items()},
-            'waiting': state['waiting'],
+            'waiting': _waiting_on_workers(state),
             'pending_wakeups': policy.pending_wakeups(),
             'stopped': state['stopped'], 'effective': 'Unknown',
         }
@@ -32182,7 +32195,11 @@ thread:
 1. It passes normal admission (project STOP refuses), then opens one owned
    process, resumes the exact thread and reads the provider's own turn
    status.
-2. A terminal provider status is recorded (exit 0).
+2. A terminal provider status is recorded (exit 0); when `completed` is
+   recorded, best-effort post-completion waiting-flag cleanup runs under the
+   short control lock (adding a housekeeping warning on contention without
+   failing the reconciled result; `failed` and `interrupted` keep existing
+   behavior).
 3. If the provider still reports the turn in progress, plain `recover`
    changes nothing (exit 6). `recover --interrupt` sends one
    `turn/interrupt` for that exact turn, drains terminal events for
@@ -32224,9 +32241,13 @@ contradicting activity) is never restored.
   is pending for the next turn only (a newer request replaces an older
   pending one; manual clears it). Both accept only `low` or `xhigh` in
   this first interface; `medium` and `high` refuse.
-- `worker register` records a worker; `worker wait` marks the lead as
-  waiting; `worker terminal` records one terminal event and queues one
-  review wakeup. Duplicate terminal events for the same worker refuse.
+- `worker register` records a worker (clearing any obsolete persisted
+  `waiting` flag when every existing worker is terminal and no wakeup
+  remains, so registration alone without `worker wait` never resurrects a
+  stale wait while genuine active waits and pending wakeups stay intact);
+  `worker wait` marks the lead as waiting; `worker terminal` records one
+  terminal event and queues one review wakeup. Duplicate terminal events
+  for the same worker refuse.
 - `stop` sets STOP. Workers keep running; new turns refuse; there is no
   automatic or manual resume in this slice.
 - `retire --session ID --reason TEXT` explicitly retires an exact
