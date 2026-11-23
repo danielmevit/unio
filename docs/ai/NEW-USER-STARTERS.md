@@ -6,6 +6,11 @@ Two basic prompts for starting Unio on a **different project**: one for a
 single AI subscription, one for several. Paste one into your AI coding CLI,
 opened in that project's folder, and fill in the brackets.
 
+For a tailored, read-only setup plan (exact shell-quoted commands and a
+copyable starter prompt) before changing any settings, run
+`unio onboard` interactively or `unio onboard --answers FILE`
+noninteractively (see [quick onboarding](../QUICK-ONBOARDING.md)).
+
 Both follow the same way of working:
 
 - The lead scopes the goal into small tasks and delegates them.
