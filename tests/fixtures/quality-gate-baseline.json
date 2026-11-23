@@ -5,7 +5,9 @@
     "test-unio-ocy-quota": "python3 -B tests/unio-ocy-quota.py",
     "test-unio-run-wait": "python3 -B tests/unio-run-wait.py",
     "test-unio-ledger-diagnostic": "python3 -B tests/unio-ledger-diagnostic.py",
-    "test-unio-worker-ref-validation": "python3 -B tests/unio-worker-ref-validation.py"
+    "test-unio-worker-ref-validation": "python3 -B tests/unio-worker-ref-validation.py",
+    "embed-onboarding-check": "python3 -B tools/embed-onboarding.py --check",
+    "test-unio-onboarding": "python3 -B tests/unio-onboarding.py"
   },
   "commands": [
     "bash -n unio-install.sh",

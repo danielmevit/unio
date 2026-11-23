@@ -1343,6 +1343,29 @@
       ]
     },
     {
+      "id": "embed-onboarding-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-onboarding.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
+    },
+    {
+      "id": "test-unio-onboarding",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-onboarding.py"
+      ],
+      "lanes": [
+        "install-smoke"
+      ]
+    },
+    {
       "id": "test-unio-native-stop",
       "argv": [
         "python3",

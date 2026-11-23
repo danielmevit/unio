@@ -52,6 +52,9 @@ through WSL, with a local browser dashboard for tasks, worker output and files.
 Install [the latest stable release](https://github.com/danielmevit/unio/releases/latest).
 Starting a different project? Copy a [beginner starter prompt](docs/ai/NEW-USER-STARTERS.md)
 for one subscription or several.
+For guided setup, run `unio onboard` from your repository. Four short questions
+give you a setup plan and a prompt you can paste into your lead AI.
+[Quick onboarding guide](docs/QUICK-ONBOARDING.md)
 See [the changelog](CHANGELOG.md) for release history.
 
 ### Tools for everyday work
