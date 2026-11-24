@@ -31783,11 +31783,19 @@ def decide(context, facts, quiet_polls, ceiling):
 
     Returns a decision dict {'effort','signal','reason'} or None (hold: no
     change). Rules, in order:
-    - a NEW matching exact-attempt terminal event wakes XHIGH (for the next
-      substantive turn, applied at the coming idle boundary);
-    - a running substantive turn queues XHIGH (never relabels the running
-      turn; the apply step only records the pending choice);
-    - a queued pending choice is consumed at an idle boundary;
+    - a NEW matching exact-attempt terminal receipt wakes XHIGH for the
+      next substantive turn (clamped to the ceiling). The wake is
+      latched: it survives routine active turns, turns missed between
+      polls, apply deferrals, nonacknowledged native results and stale
+      pending choices, and retires ONLY after the native requested level
+      for the wake target is concretely acknowledged AND a subsequent
+      turn boundary is observed;
+    - a running substantive turn is never relabelled, and a routine
+      active or unseen turn never queues or emits XHIGH on its own: mere
+      activity only resets the quiet count;
+    - a queued pending choice is consumed at an idle boundary (a pending
+      field is intent only; it is never consumed while a latched wake is
+      outstanding, so a stale pending LOW can never erase the XHIGH);
     - LOW only for a POSITIVELY recognized quiet wait: a known completed
       turn plus sustained quiet idle polls and no outstanding wake;
     - unknown/degraded evidence holds (the automatic switches stay pending
@@ -31806,9 +31814,30 @@ def decide(context, facts, quiet_polls, ceiling):
     turn = facts['turn']
     running = status == 'active' and (turn is None
                                       or turn['status'] == 'inProgress')
+    if context['wake'] and not context['wake_ack'] \
+            and facts['native_requested'] == clamp_ceiling('xhigh', ceiling) \
+            and facts['native_ack'] == 'acknowledged':
+        # Concrete native evidence only: the queued choice or the setter
+        # outcome alone (an unanswered RPC, an 'unavailable' rejection) is
+        # intent, never application. The acknowledged matching level arms
+        # the latch; retirement still waits for a subsequent observed
+        # turn boundary, never _settled alone ('unavailable' includes no
+        # native application).
+        context['wake_ack'] = True
+
+    def adopt_boundary(turn_status):
+        # A turn boundary: adopt the metadata and reset the quiet count.
+        # An unacknowledged wake is never consumed by the adoption.
+        context['turn_status'] = turn_status
+        context['quiet'] = 0
+        if context['wake'] and context['wake_ack']:
+            context['wake'] = False
+            context['wake_ack'] = False
+
     if facts['new_wake']:
         context['quiet'] = 0
         context['wake'] = True
+        context['wake_ack'] = False   # a fresh receipt re-arms the latch
         return xhigh('attempt_terminal_wake',
                      'exact registered native attempt(s) %s reached an '
                      'immutable terminal receipt; XHIGH is selected before '
@@ -31816,38 +31845,37 @@ def decide(context, facts, quiet_polls, ceiling):
                      'is reported, never treated as accepted delivery)'
                      % ','.join(sorted(facts['new_wake'])[:4]))
     if running:
+        # Mere activity is never evidence that substantive work is due: a
+        # routine active turn never emits or queues XHIGH, and the running
+        # turn is never relabelled (the latched wake is preserved).
         if turn is not None and turn['id'] != context['turn_id']:
             context['turn_id'] = turn['id']
-            context['turn_status'] = 'inProgress'
-            context['wake'] = False   # the wake was delivered to this turn
-            context['quiet'] = 0
-        return xhigh('turn_in_progress',
-                     'a substantive turn is running: XHIGH is queued for the '
-                     'continuation boundary and the running turn is never '
-                     'relabelled')
+            adopt_boundary('inProgress')
+        return None
     if status != 'idle':
         return None
     if turn is not None and turn['id'] != context['turn_id']:
-        # A different turn appeared between polls: adopt it, reset the
-        # counters and hold (its evidence was never observed, so it is
-        # never classified as routine).
+        # A different turn appeared between polls: adopt it and hold (its
+        # evidence was never observed, so it is never classified as
+        # routine); a wake missed between polls is not consumed.
         context['turn_id'] = turn['id']
-        context['turn_status'] = turn['status']
-        context['wake'] = False
-        context['quiet'] = 0
+        adopt_boundary(turn['status'])
         return None
     if turn is not None and turn['status'] in TERMINAL_TURN_STATUSES \
             and turn['status'] != context['turn_status']:
-        context['turn_status'] = turn['status']
-        context['quiet'] = 0
-        return None   # just observed terminal: start the quiet count
+        # A just-observed terminal boundary: start the quiet count; an
+        # acknowledged wake retires here at the earliest.
+        adopt_boundary(turn['status'])
+        return None
     if facts['pending_effort'] is not None and not context['wake']:
         return {'effort': clamp_ceiling(facts['pending_effort'], ceiling),
                 'signal': 'pending_consumed',
                 'reason': 'the queued pending choice is consumed at this '
-                          'idle boundary'}
+                          'idle boundary (intent only; it never retires a '
+                          'latched wake)'}
     if context['wake']:
-        return None   # hold XHIGH while the woken results await the turn
+        return None   # hold XHIGH until the acknowledged native application
+                      # retires the latched wake at a later turn boundary
     if not facts.get('waiting_verified'):
         context['quiet'] = 0
         return None
@@ -31878,8 +31906,9 @@ AUTO_SUSPENDED = ('', 'owner', 'native', 'stop', 'journal_full')
 FEATURE_KEYS = frozenset(('state', 'stage', 'observed_at'))
 FEATURE_STATES = ('unknown', 'disabled', 'enabled')
 CONTEXT_KEYS = frozenset(('turn_id', 'turn_status', 'quiet', 'wake',
-                          'seen_receipts', 'obsolete', 'watched'))
-LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched',))
+                          'wake_ack', 'seen_receipts', 'obsolete', 'watched'))
+LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched', 'wake_ack'))
+PRE_WAKE_ACK_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('wake_ack',))
 WATCHED_KEYS = frozenset(('task', 'worker', 'attempt_id', 'state', 'woken'))
 CONTEXT_STATUSES = ('', 'inProgress', 'completed', 'failed', 'interrupted')
 DECISION_KEYS = frozenset(('effort', 'signal', 'reason', 'at'))
@@ -31970,6 +31999,8 @@ def _validate_auto_record(doc):
     context = doc.get('context')
     if isinstance(context, dict) and set(context) == LEGACY_CONTEXT_KEYS:
         context['watched'] = []
+    if isinstance(context, dict) and set(context) == PRE_WAKE_ACK_CONTEXT_KEYS:
+        context['wake_ack'] = False
     if not isinstance(context, dict) or set(context) != CONTEXT_KEYS:
         refuse()
     if context['turn_status'] not in CONTEXT_STATUSES:
@@ -31983,6 +32014,8 @@ def _validate_auto_record(doc):
                 or not 0 <= context[key] <= COUNTER_BOUND:
             refuse()
     if type(context.get('wake')) is not bool:
+        refuse()
+    if type(context.get('wake_ack')) is not bool:
         refuse()
     seen = context.get('seen_receipts')
     if not isinstance(seen, list) or len(seen) > SEEN_BOUND:
@@ -33179,7 +33212,8 @@ def probe_feature(conn, thread_id):
 
 def _fresh_context():
     return {'turn_id': '', 'turn_status': '', 'quiet': 0, 'wake': False,
-            'seen_receipts': [], 'obsolete': 0, 'watched': []}
+            'wake_ack': False, 'seen_receipts': [], 'obsolete': 0,
+            'watched': []}
 
 
 def _fresh_auto_record(root, thread_id, ceiling, poll_interval, quiet_polls,
@@ -33625,6 +33659,8 @@ def observe_cycle(root, record):
             'waiting_verified': attached_ok and scan['waiting_verified'],
             'pending_effort': (attach_record['pending']['effort']
                                if attach_record['pending'] else None),
+            'native_requested': attach_record['effort']['requested'],
+            'native_ack': attach_record['effort']['ack'],
         }
         _maybe_decide(record, facts)
         if new_wake:
@@ -35119,10 +35155,22 @@ concretely: LOW only while waiting on a verified currently waiting
 attempt linked to this explicitly attached owner and current workspace
 (after a known completed turn and sustained quiet idle polls — idle
 without workers never lowers to LOW), and XHIGH for the next substantive
-turn. While a turn runs, the choice is only QUEUED as the attach record's
-pending choice — the running turn is never relabelled, and no setting is
-claimed to take effect before its actual idle acknowledgement — and
-consumed at the next idle boundary. Identical decisions and settled
+turn after a matching exact receipt. While a turn runs, an
+already-decided choice is only QUEUED as the attach record's pending
+choice — the running turn is never relabelled, and no setting is
+claimed to take effect before its actual idle acknowledgement — and a
+queued pending field is intent only: it is consumed at the next idle
+boundary, never while a latched wake is outstanding (a stale pending
+LOW can never erase the XHIGH). A routine active or unseen turn never
+selects or queues XHIGH on its own — no `turn_in_progress` promotion
+exists; mere activity only resets the quiet count. The exact-receipt
+wake is latched: it survives routine activity, turns missed between
+polls, apply deferrals, nonacknowledged native results and stale
+pending choices, and retires only after the concrete acknowledged
+native requested level for the wake target (clamped to the ceiling)
+plus a subsequent observed turn boundary — never on intent or an
+unanswered/failed setter alone (`unavailable` is not application).
+Identical decisions and settled
 (requested, ack) pairs are never re-sent (a dwell bounds mutating
 attempts); retryable admission skips and transient state/lock refusals
 stay bounded, report their condition without crashing or filling
