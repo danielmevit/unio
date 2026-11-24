@@ -934,6 +934,17 @@
       ]
     },
     {
+      "id": "test-unio-lead-session-retirement",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-lead-session-retirement.py"
+      ],
+      "lanes": [
+        "managed-lead"
+      ]
+    },
+    {
       "id": "test-unio-lead-session-codex",
       "argv": [
         "python3",
