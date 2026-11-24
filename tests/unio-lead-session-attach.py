@@ -259,21 +259,33 @@ def main():
             reply({'id': request_id, 'result': {'data': data,
                                                  'nextCursor': None}})
         elif method == 'thread/read':
+            if behavior().get('read_silence'):
+                continue
+            if behavior().get('read_error'):
+                reply({'id': request_id, 'error': {
+                    'code': -32603, 'message': 'fake daemon read error'}})
+                continue
             thread_id = params.get('threadId')
             state = load_state()
             effort = behavior().get('read_effort')
-            if effort is None:
+            if effort is None and not behavior().get('read_effort_omitted'):
                 effort = state.get('efforts', {}).get(thread_id, 'medium')
             read_id = behavior().get('read_foreign_id', thread_id)
             if (behavior().get('read_foreign_id_after_settings')
                     and thread_id in state.get('efforts', {})):
                 read_id = FOREIGN_ID
-            reply({'id': request_id, 'result': {'thread': {
+            read_cwd = behavior().get('read_cwd')
+            thread_doc = {
                 'id': read_id,
                 'status': {'type': behavior().get('read_status', 'idle')},
-                'reasoningEffort': effort,
                 'model': behavior().get('read_model', MODEL),
-                'turns': []}}})
+                'turns': []
+            }
+            if not behavior().get('read_effort_omitted'):
+                thread_doc['reasoningEffort'] = effort
+            if read_cwd is not None:
+                thread_doc['cwd'] = read_cwd
+            reply({'id': request_id, 'result': {'thread': thread_doc}})
         elif method == 'thread/turns/list':
             if behavior().get('turns_malformed'):
                 reply({'id': request_id, 'result': {'data': [{'id': 'x'}]}})
@@ -287,11 +299,26 @@ def main():
             data = [] if turn is None else [turn]
             reply({'id': request_id, 'result': {'data': data,
                                                  'nextCursor': None}})
-        elif method == 'feature/list':
-            features = behavior().get('features', [{
-                'name': 'step_model_switching', 'enabled': False,
-                'stage': 'underDevelopment'}])
-            reply({'id': request_id, 'result': {'features': features}})
+        elif method == 'experimentalFeature/list':
+            pages = behavior().get('feature_pages')
+            if pages is not None:
+                cursor = params.get('cursor')
+                page_data, next_cursor = pages.get(cursor, ([], None))
+                reply({'id': request_id, 'result': {
+                    'data': page_data, 'nextCursor': next_cursor}})
+            elif behavior().get('features_malformed'):
+                reply({'id': request_id, 'result': {'data': 'not-a-list'}})
+            elif behavior().get('features_entry_malformed'):
+                reply({'id': request_id, 'result': {'data': [{
+                    'name': 'step_model_switching', 'enabled': 'not-a-bool', 'stage': 'beta'}]}})
+            elif behavior().get('features_error'):
+                reply({'id': request_id, 'error': {
+                    'code': -32603, 'message': 'daemon feature error'}})
+            else:
+                features = behavior().get('features', [{
+                    'name': 'step_model_switching', 'enabled': False,
+                    'stage': 'underDevelopment'}])
+                reply({'id': request_id, 'result': {'data': features, 'nextCursor': None}})
         elif method == 'thread/settings/update':
             mode = behavior().get('settings', 'ok')
             if mode == 'silence':

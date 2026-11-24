@@ -56,7 +56,7 @@ What the observer is and is not:
   ``codex app-server proxy`` child, ``initialize``, one metadata-only
   ``thread/read (includeTurns false)``, one metadata-only
   ``thread/turns/list (limit 1, desc, itemsView notLoaded)``, a cached
-  read-only ``feature/list`` probe, the read-only local attempt-ledger scan
+  read-only ``experimentalFeature/list`` probe, the read-only local attempt-ledger scan
   above, and — only when the decision changed and the boundary is safe — ONE
   mutation through the EXISTING guarded setter. No turn/start, no
   thread/resume, thread/start or thread/fork, no empty polling turns, no
@@ -1583,7 +1583,7 @@ def _anchor_values(attach_record):
 def probe_feature(conn, thread_id):
     """READ-ONLY authoritative step_model_switching capability probe.
 
-    Consults the server scope and the thread scope of ``feature/list``.
+    Consults the server scope and the thread scope of ``experimentalFeature/list``.
     Nothing is toggled: the process-wide runtime map
     (``experimentalFeature/enablement/set``) is never called; the state is
     honestly ``unknown`` when the probe is unavailable rather than guessed.
@@ -1988,7 +1988,7 @@ def observe_cycle(root, record):
         # outside the anchors suspends automation and is never overwritten.
         anchors = _anchor_values(attach_record)
         fresh = reading['reasoning_effort']
-        if anchors and (fresh is None or fresh not in anchors):
+        if anchors and fresh is not None and fresh not in anchors:
             with at._record_guard(root):
                 fresh_record = at._load_record(root, thread_id)
                 if fresh_record is not None and not fresh_record['detached']:
@@ -2004,6 +2004,19 @@ def observe_cycle(root, record):
                      'effort is now %r); automation never overwrites it'
                      % (fresh,))
             return record
+        if fresh is None and not record['last_cycle_error']:
+            record['last_cycle_error'] = (
+                'native reasoning effort is omitted or unavailable; '
+                'observation stays uncertain')
+        read_cwd = reading.get('cwd')
+        if read_cwd is not None:
+            expected_ws = str(root)
+            expected_ws_resolved = str(Path(root).resolve())
+            if read_cwd not in (expected_ws, expected_ws_resolved, record.get('workspace')):
+                record['last_cycle_error'] = (
+                    'thread workspace %s does not match expected %s; '
+                    'skipping mutation' % (read_cwd, root))
+                return record
         if record['feature']['state'] == 'unknown':
             feature = probe_feature(conn, thread_id)
             record['feature'] = {'state': feature['state'],

@@ -29,13 +29,18 @@ delivery). At an acknowledged idle boundary the controller selects
 concrete requested LOW while waiting and XHIGH for the next substantive
 turn, through the existing guarded thread/settings/update setter with
 the new `auto` source (intent journaled before the RPC; the
-capacity-bound refusal before any settings call is unchanged). While a
+capacity-bound refusal before any settings call is unchanged; wire
+acknowledgement is distinguished from confirmed matching native requested
+effort on the exact idle thread and typed workspace identity, with stale,
+absent, or mismatching readbacks staying uncertain without further automatic
+writes). While a
 turn runs the choice is only queued as pending (the running turn is never
 relabelled, and no setting is claimed to take effect before its idle
 acknowledgement). STOP means no connection and no mutation, never
 auto-resumed; native manual changes and `auto manual` pin/suspend
 automation; `auto resume` is authority only. Additive attach surface:
-metadata-only read_latest_turn, read-only feature_probe, the `auto`
+metadata-only read_latest_turn, read-only feature_probe via
+experimentalFeature/list with bounded typed data/nextCursor pagination, the `auto`
 journal source. Effective provider effort remains Unknown; no feature flag
 is flipped; no turn/start, thread resume/start/fork, no new thread, no
 extra inference during a wait. Proven by tests/unio-lead-session-auto.py,

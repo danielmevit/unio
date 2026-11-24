@@ -623,13 +623,17 @@ Execution lifecycle: each poll cycle is one bounded burst — the
 observer's own `codex app-server proxy` child, `initialize`, one
 metadata-only `thread/read (includeTurns false)`, one metadata-only
 `thread/turns/list (limit 1, desc, itemsView notLoaded)`, a cached
-read-only `feature/list` probe, a read-only scan of the local attempt
-evidence, and at most ONE mutation. The mutation is always the existing
-guarded setter `thread/settings/update (threadId, effort)` with the new
-source name `auto`, journaled intent-before-RPC through the unchanged
-attach attempt journal (the capacity-bound refusal before any settings
-call is preserved). At an idle boundary a safe decision is applied
-concretely: LOW only while waiting on a verified currently waiting
+read-only `experimentalFeature/list` probe (bounded typed pagination,
+never toggled), a read-only scan of the local attempt evidence, and
+at most ONE mutation. The mutation is always the existing guarded
+setter `thread/settings/update (threadId, effort)` with the new source
+name `auto`, journaled intent-before-RPC through the unchanged attach
+attempt journal (the capacity-bound refusal before any settings call is
+preserved). The setter requires readback confirmation: wire acknowledgment
+is distinguished from confirmed matching native requested effort on the
+exact idle thread and workspace identity; stale, absent, or mismatching
+readbacks stay uncertain without blind retries or further automatic writes.
+At an idle boundary a safe decision is applied concretely: LOW only while waiting on a verified currently waiting
 attempt linked to this explicitly attached owner and current workspace
 (after a known completed turn and sustained quiet idle polls — idle
 without workers never lowers to LOW), and XHIGH for the next substantive

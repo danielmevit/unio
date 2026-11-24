@@ -609,8 +609,14 @@ class AttachConnection:
             except Refusal as exc:
                 raise Refusal('thread/read returned an invalid native '
                               'model') from exc
+        cwd = thread.get('cwd')
+        if cwd is not None:
+            try:
+                _bounded(cwd, 1024, 'thread cwd')
+            except Refusal as exc:
+                raise Refusal('thread/read returned an invalid thread cwd') from exc
         return {'status_type': status_type, 'reasoning_effort': effort,
-                'model': model}
+                'model': model, 'cwd': cwd}
 
     def read_latest_turn(self, thread_id):
         """The newest turn's METADATA only (contract 0534 evidence path).
@@ -669,40 +675,63 @@ class AttachConnection:
     def feature_probe(self, thread_id=None):
         """READ-ONLY authoritative probe of a daemon feature entry.
 
-        ``feature/list`` in the server scope (no params) and in the thread
-        scope (``threadId``) reports e.g. the daemon's
-        ``step_model_switching`` entry (observed 2026-11-17: stage
-        underDevelopment, enabled false in both scopes at codex-cli
-        0.169.0). Nothing is enabled or toggled here: this is a metadata
+        ``experimentalFeature/list`` in the server scope (threadId absent)
+        and in the thread scope (``threadId``) reports e.g. the daemon's
+        ``step_model_switching`` entry. Uses bounded typed data/nextCursor
+        pagination instead of guessing or unpaginated feature lists.
+        Handles malformed/absent capability, repeated cursor loops and page
+        caps honestly. Nothing is enabled or toggled here: this is a metadata
         read for honest capability reporting; the process-wide runtime
         toggle (``experimentalFeature/enablement/set``) is NEVER called by
-        this connector. An absent, malformed or rejected probe returns
-        ``unknown`` — the capability is determined from live evidence at
-        the update boundary, never guessed.
+        this connector. The step_model_switching feature does not establish
+        success of a future-turn setter and is never toggled. An absent,
+        malformed or rejected probe returns ``unknown`` — the capability is
+        determined from live evidence at the update boundary, never guessed.
         """
-        params = {} if thread_id is None else {'threadId': thread_id}
-        reply = self.rpc('feature/list', params)
-        features = reply.get('features') if isinstance(reply, dict) else None
         scope = 'server' if thread_id is None else 'thread'
-        if not isinstance(features, list):
-            return {'scope': scope, 'state': 'unknown', 'stage': None,
-                    'observed_at': _now()}
-        for entry in features:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get('name') != 'step_model_switching':
-                continue
-            enabled = entry.get('enabled')
-            stage = entry.get('stage')
-            if not isinstance(enabled, bool) or not isinstance(stage, str):
-                break
+        cursor = None
+        seen_cursors = set()
+        for _ in range(PAGES_BOUND):
+            params = {'cursor': cursor, 'limit': PAGE_SIZE}
+            if thread_id is not None:
+                params['threadId'] = thread_id
             try:
-                _bounded(stage, 64, 'feature stage')
-            except Refusal:
+                reply = self.rpc('experimentalFeature/list', params)
+            except (Refusal, ProviderRejected):
+                return {'scope': scope, 'state': 'unknown', 'stage': None,
+                        'observed_at': _now()}
+            if not isinstance(reply, dict):
+                return {'scope': scope, 'state': 'unknown', 'stage': None,
+                        'observed_at': _now()}
+            data = reply.get('data')
+            if not isinstance(data, list):
+                return {'scope': scope, 'state': 'unknown', 'stage': None,
+                        'observed_at': _now()}
+            for entry in data:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get('name') != 'step_model_switching':
+                    continue
+                enabled = entry.get('enabled')
+                stage = entry.get('stage')
+                if not isinstance(enabled, bool) or not isinstance(stage, str):
+                    return {'scope': scope, 'state': 'unknown', 'stage': None,
+                            'observed_at': _now()}
+                try:
+                    _bounded(stage, 64, 'feature stage')
+                except Refusal:
+                    return {'scope': scope, 'state': 'unknown', 'stage': None,
+                            'observed_at': _now()}
+                return {'scope': scope,
+                        'state': 'enabled' if enabled else 'disabled',
+                        'stage': stage, 'observed_at': _now()}
+            next_cursor = reply.get('nextCursor')
+            if next_cursor is None or next_cursor == '':
                 break
-            return {'scope': scope,
-                    'state': 'enabled' if enabled else 'disabled',
-                    'stage': stage, 'observed_at': _now()}
+            if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
         return {'scope': scope, 'state': 'unknown', 'stage': None,
                 'observed_at': _now()}
 
@@ -1574,11 +1603,46 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
     _journal_append(root, thread_id, intent)
     try:
         conn.update_thread_effort(thread_id, effort)
-        ack, code, error = 'acknowledged', 0, None
+        wire_ack = True
     except ProviderRejected as exc:
+        wire_ack = False
         ack, code, error = 'unavailable', 5, str(exc)
     except Refusal as exc:
+        wire_ack = False
         ack, code, error = 'uncertain', 6, str(exc)
+
+    reading = None
+    if wire_ack:
+        try:
+            reading = conn.read_loaded_thread(thread_id)
+        except (Refusal, ProviderRejected, Exception) as exc:
+            ack, code, error = 'uncertain', 6, 'readback observation unavailable: ' + str(exc)
+            reading = None
+
+        if reading is not None:
+            status_type = reading.get('status_type')
+            read_effort = reading.get('reasoning_effort')
+            read_cwd = reading.get('cwd')
+            expected_ws = str(root)
+            expected_ws_resolved = str(Path(root).resolve())
+
+            if status_type != 'idle':
+                ack, code, error = 'uncertain', 6, (
+                    'readback thread status is %s (expected idle)' % status_type)
+            elif read_cwd is not None and read_cwd not in (expected_ws, expected_ws_resolved, record.get('workspace')):
+                ack, code, error = 'uncertain', 6, (
+                    'readback thread workspace %s does not match expected %s'
+                    % (read_cwd, expected_ws))
+            elif read_effort is None:
+                ack, code, error = 'uncertain', 6, (
+                    'readback native reasoning effort omitted or null')
+            elif read_effort != effort:
+                ack, code, error = 'uncertain', 6, (
+                    'readback native effort %s does not match requested %s'
+                    % (read_effort, effort))
+            else:
+                ack, code, error = 'acknowledged', 0, None
+
     error = _bounded_utf8(error, JOURNAL_ERROR_BOUND)
     _apply_effort.last_error = error
     try:
@@ -1606,6 +1670,8 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
                         'updated_at': _now()}
     if ack == 'acknowledged':
         record['pending'] = None
+        if reading is not None:
+            _observe(record, reading)
     return ack, code
 
 
@@ -1867,6 +1933,8 @@ def _observe_record_after_apply(conn, record, thread_id):
     """
     if record['effort']['ack'] != 'acknowledged':
         return
+    if record.get('native', {}).get('effort') == record['effort']['requested']:
+        return
     try:
         reading = conn.read_loaded_thread(thread_id)
         _observe(record, reading)
@@ -1981,7 +2049,7 @@ def cmd_phase(root, args):
             if record['native']['effort'] is not None:
                 anchors.add(record['native']['effort'])
             fresh = reading['reasoning_effort']
-            if anchors and (fresh is None or fresh not in anchors):
+            if anchors and fresh is not None and fresh not in anchors:
                 record['auto'] = False
                 with _record_guard(root):
                     record['native'] = {'effort': fresh,
