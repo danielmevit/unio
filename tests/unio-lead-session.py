@@ -628,7 +628,44 @@ def run_suite(base):
     print('ok mutating controls need the current owner; stale views are '
           'labelled historical', flush=True)
 
-    # 15. Stale persisted waiting flag after completion-cleanup contention
+    # 15. Explicit retirement without starting a new session: refuses when
+    #     not proved inactive, succeeds when stopped/settled, stays
+    #     idempotent on identical disposition, preserves historical reads.
+    ws = Workspace(base)
+    sid = ws.start()['session_id']
+    ws.run('r1', 'turn before retire\n')
+    assert 'session STOP is not set' in refuses(
+        ['--project', str(ws.root), 'retire', '--session', sid,
+         '--reason', 'too early', '--json'])
+    assert (ws.root / 'coord' / 'lead-effort' / 'owner.json').exists()
+    ws.stop()
+    before_log = len(ws.rpc_log())
+    retired = call(['--project', str(ws.root), 'retire', '--session', sid,
+                    '--reason', 'operator finished', '--json'])[0]
+    assert retired['retired'] is True and retired['already_retired'] is False
+    assert retired['historical'] is True and retired['stopped'] is True
+    assert not (ws.root / 'coord' / 'lead-effort' / 'owner.json').exists()
+    assert len(ws.rpc_log()) == before_log  # zero provider calls
+    dup = call(['--project', str(ws.root), 'retire', '--session', sid,
+                '--reason', 'operator finished', '--json'])[0]
+    assert dup['already_retired'] is True and dup['idempotent_replay'] is True
+    assert dup['retirement']['retired_at'] == retired['retirement']['retired_at']
+    assert 'different reason' in refuses(
+        ['--project', str(ws.root), 'retire', '--session', sid,
+         '--reason', 'changed reason', '--json'])
+    hist = call(['--project', str(ws.root), 'status', '--session', sid,
+                 '--json'])[0]
+    assert hist['historical'] is True and hist['retired'] is True
+    assert hist['turns_completed'] == 1
+    assert 'records' in call(['--project', str(ws.root), 'output',
+                              '--session', sid, '--json'])[0]
+    assert 'workspace owner mismatch' in refuses(
+        ['--project', str(ws.root), 'stop', '--session', sid, '--json'])
+    next_view = ws.start()
+    assert next_view['session_id'] != sid
+    print('ok explicit retire clears owner without new session, keeps history '
+          'and stays idempotent', flush=True)
+    # 16. Stale persisted waiting flag after completion-cleanup contention
     #     must not be resurrected by registering a new worker without
     #     `worker wait`, while genuine active waits, pending wakeups,
     #     completion Unknown/rejected behavior, replay, STOP and ownership
