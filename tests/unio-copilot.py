@@ -25,10 +25,20 @@ assert a[0]=='--no-auto-update',a
 a=a[1:]
 mode=os.environ.get('FAKE_MODE','ok')
 if a==['--version']:
- print('GitHub Copilot CLI '+os.environ.get('FAKE_VERSION','1.0.95')+'.')
+ if 'FAKE_VERSION_LINE' in os.environ:print(os.environ['FAKE_VERSION_LINE']);raise SystemExit()
+ print('GitHub Copilot CLI '+os.environ.get('FAKE_VERSION','1.0.108')+'.')
  print('A newer version 9.9.9 is available.');raise SystemExit()
-if a==['config','continueOnAutoMode']:
- v=os.environ.get('FAKE_CONTINUE','unset')
+if a==['--help']:
+ hm=os.environ.get('FAKE_HELP_MODE','current')
+ if hm=='fail':raise SystemExit(1)
+ flags=['--no-auto-update','--model','--auto-tier','--max-ai-credits','--usage-output-file','--log-dir','--log-level','--stream','--output-format','--silent','--no-custom-instructions','--no-ask-user','--no-experimental','--no-bash-env','--disable-builtin-mcps','--secret-env-vars','--disable-mcp-server','--available-tools','--excluded-tools','--deny-tool','--allow-all-tools']
+ if hm=='missing_safety':flags.remove('--deny-tool')
+ if hm=='legacy':flags+=['--no-remote','--no-remote-export']
+ elif hm in ('current','missing_safety'):flags+=['--sync-session[=<on|off>] [possible values: on, off]']
+ print('\n'.join(flags));raise SystemExit()
+if len(a)==2 and a[0]=='config':
+ cfg={'continueOnAutoMode':os.environ.get('FAKE_CONTINUE','unset'),'remoteSessions':os.environ.get('FAKE_REMOTE_SESSIONS','unset'),'ahpEnvironment.acceptRemoteConnections':os.environ.get('FAKE_ACCEPT_REMOTE','unset')}
+ v=cfg.get(a[1],'unset')
  if v=='unset':raise SystemExit(1)
  print(v);raise SystemExit()
 if a==['plugin','list','--json']:
@@ -50,8 +60,13 @@ assert get('--model')=='auto' and get('--auto-tier')=='balance'
 assert '--reasoning-effort' not in a and '--effort' not in a
 assert get('--max-ai-credits')==e.get('EXPECT_CREDITS','30') and get('--stream')=='off'
 assert get('--output-format')=='json' and get('--log-level')=='none'
-for f in ['--no-custom-instructions','--no-ask-user','--no-experimental','--no-bash-env','--no-remote','--no-remote-export','--disable-builtin-mcps','--allow-all-tools','--silent']:
+for f in ['--no-custom-instructions','--no-ask-user','--no-experimental','--no-bash-env','--disable-builtin-mcps','--allow-all-tools','--silent']:
  assert f in a,f
+sync_mode=e.get('EXPECT_SYNC_MODE','sync_session_off')
+if sync_mode=='legacy_no_remote':
+ assert '--no-remote' in a and '--no-remote-export' in a and '--sync-session=off' not in a,a
+else:
+ assert '--sync-session=off' in a and '--no-remote' not in a and '--no-remote-export' not in a,a
 for f in ['-p','--prompt','--resume','--continue','--autopilot','--fleet','--enable-memory','--experimental','--allow-all','--share']:
  assert f not in a,f
 vals=lambda p:[x[len(p):] for x in a if x.startswith(p)]
@@ -224,8 +239,12 @@ class CopilotTests(unittest.TestCase):
         proposal = Path(r["proposal_path"]).read_bytes()
         self.assertEqual(proposal, b"Proposal: rename the helper.")
         self.assertEqual(channel.read_bytes(), proposal)
+        self.assertEqual(r["schema_version"], 1)
         self.assertEqual(r["proposal_source"], "assistant.message")
         self.assertEqual(r["output_transport"], "copilot_jsonl_1.0.95")
+        self.assertEqual(r["output_transport_format"], "copilot_jsonl")
+        self.assertEqual(r["remote_sync_mode"], "sync_session_off")
+        self.assertEqual(r["cli_version"], "1.0.108")
         raw = Path(r["raw_stdout_path"]).read_bytes()
         self.assertIn(b"RAW-SECRET-SENTINEL", raw)
         self.assertNotIn(b"RAW-SECRET-SENTINEL", proposal)
@@ -253,18 +272,78 @@ class CopilotTests(unittest.TestCase):
                      ("--time-limit", "7201"), ("--time-limit", "nan")]:
             with self.subTest(args=args):
                 self.assertNotEqual(self.invoke(*args).returncode, 0)
-        self.assertEqual(self.invoke(FAKE_VERSION="1.0.96").returncode, 2)
+        for hm in ("missing_sync", "missing_safety", "fail"):
+            with self.subTest(help_mode=hm):
+                self.assertEqual(self.invoke(FAKE_HELP_MODE=hm).returncode, 2)
         self.receipts.chmod(0o755)
         self.assertEqual(self.invoke().returncode, 2)
         self.receipts.chmod(0o700)
         self.assertFalse(self.marker.exists())
         self.assertFalse(list(self.receipts.iterdir()))
 
+    def test_legacy_and_current_cli_switch_behavior(self):
+        for env, ver, sync_mode in [
+            (dict(FAKE_VERSION="1.0.114", FAKE_HELP_MODE="current", EXPECT_SYNC_MODE="sync_session_off"), "1.0.114", "sync_session_off"),
+            (dict(FAKE_VERSION="1.0.108", FAKE_HELP_MODE="current", EXPECT_SYNC_MODE="sync_session_off"), "1.0.108", "sync_session_off"),
+            (dict(FAKE_VERSION="1.0.95", FAKE_HELP_MODE="legacy", EXPECT_SYNC_MODE="legacy_no_remote"), "1.0.95", "legacy_no_remote"),
+            (dict(FAKE_VERSION="unknown-banner", FAKE_HELP_MODE="current", EXPECT_SYNC_MODE="sync_session_off"), "unknown-banner", "sync_session_off"),
+            (dict(FAKE_VERSION_LINE="unrecognized banner", FAKE_HELP_MODE="current", EXPECT_SYNC_MODE="sync_session_off"), "unknown", "sync_session_off"),
+        ]:
+            with self.subTest(ver=ver, sync_mode=sync_mode):
+                p = self.invoke(**env)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                latest = max(self.receipts.glob("copilot-run-*/receipt.json"), key=lambda q: q.stat().st_mtime_ns)
+                r = json.loads(latest.read_text())
+                self.assertEqual(r["schema_version"], 1)
+                self.assertEqual(r["output_transport"], "copilot_jsonl_1.0.95")
+                self.assertEqual(r["output_transport_format"], "copilot_jsonl")
+                self.assertEqual((r["outcome"], r["cli_version"], r["remote_sync_mode"]), ("proposal_recorded", ver, sync_mode))
+                self.assertEqual((r["effective_model"], r["effective_ai_lab"], r["effective_effort"], r["remaining_allowance"]), ("unknown",) * 4)
+                self.assertEqual(Path(r["proposal_path"]).read_bytes(), b"Proposal: rename the helper.")
+
+    def test_parse_cli_version_and_legacy_reader_contract(self):
+        self.assertEqual(worker.parse_cli_version(b"GitHub Copilot CLI 1.0.114.\nUpdate available\n"), "1.0.114")
+        self.assertEqual(worker.parse_cli_version(b"GitHub Copilot CLI 1.0.108.\n"), "1.0.108")
+        self.assertEqual(worker.parse_cli_version(b"GitHub Copilot CLI 1.0.95\n"), "1.0.95")
+        self.assertEqual(worker.parse_cli_version(b"other-tool 1.0.0\n"), "unknown")
+        self.assertEqual(worker.parse_cli_version(b""), "unknown")
+        p = self.invoke(FAKE_VERSION="1.0.114")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = self.receipt()
+        # Legacy schema_version 1 readers expect output_transport == "copilot_jsonl_1.0.95".
+        self.assertEqual(r["schema_version"], 1)
+        self.assertEqual(r["output_transport"], "copilot_jsonl_1.0.95")
+        # Current transport metadata is exposed additively alongside cli_version.
+        self.assertEqual((r["output_transport_format"], r["cli_version"], r["remote_sync_mode"]),
+                         ("copilot_jsonl", "1.0.114", "sync_session_off"))
+
+    def test_explicitly_disabled_plugins_admitted(self):
+        cases = [
+            ('[{"name":"browser-use","marketplace":"","version":"0.1.0","enabled":false,"source":"builtin"}]', ["browser-use"]),
+            ('[{"name":"p","enabled":false,"source":"installed"}]', ["p"]),
+        ]
+        for raw_plugins, expected_disabled in cases:
+            with self.subTest(plugins=raw_plugins):
+                p = self.invoke(FAKE_PLUGINS=raw_plugins)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                latest = max(self.receipts.glob("copilot-run-*/receipt.json"), key=lambda q: q.stat().st_mtime_ns)
+                r = json.loads(latest.read_text())
+                self.assertEqual((r["outcome"], r["plugins"], r["disabled_plugins"]), ("proposal_recorded", 0, expected_disabled))
+
     def test_metadata_refusals_before_prompt(self):
-        cases = [(dict(FAKE_PLUGINS='[{"name":"p","enabled":false,"source":"installed"}]'), "plugins_present"),
+        cases = [(dict(FAKE_PLUGINS='[{"name":"p","enabled":true,"source":"installed"}]'), "plugins_present"),
+                 (dict(FAKE_PLUGINS='[{"name":"browser-use","enabled":true,"source":"builtin"}]'), "plugins_present"),
                  (dict(FAKE_PLUGINS='{"plugins":[]}'), "invalid_plugin_metadata"),
+                 (dict(FAKE_PLUGINS='[{"name":"p","source":"installed"}]'), "invalid_plugin_metadata"),
+                 (dict(FAKE_PLUGINS='[{"name":"p","enabled":"false","source":"installed"}]'), "invalid_plugin_metadata"),
+                 (dict(FAKE_PLUGINS='[{"name":"p","enabled":null,"source":"builtin"}]'), "invalid_plugin_metadata"),
+                 (dict(FAKE_PLUGINS='[{"enabled":false,"source":"builtin"}]'), "invalid_plugin_metadata"),
+                 (dict(FAKE_PLUGINS='[{"name":"p","enabled":false}]'), "invalid_plugin_metadata"),
                  (dict(FAKE_CONTINUE="true"), "auto_fallback_enabled"),
                  (dict(FAKE_CONTINUE="maybe"), "unrecognized_auto_fallback_setting"),
+                 (dict(FAKE_REMOTE_SESSIONS="true"), "remote_control_enabled"),
+                 (dict(FAKE_ACCEPT_REMOTE="true"), "remote_control_enabled"),
+                 (dict(FAKE_REMOTE_SESSIONS="maybe"), "unrecognized_remote_control_setting"),
                  (dict(FAKE_MCP='["ok", "--allow-all"]'), "invalid_mcp_metadata"),
                  (dict(FAKE_MCP='["has space"]'), "invalid_mcp_metadata")]
         for env, outcome in cases:

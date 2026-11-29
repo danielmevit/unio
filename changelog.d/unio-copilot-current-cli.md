@@ -1,0 +1,6 @@
+### Changed
+- Updated `tools/copilot-worker.py` to replace the guessed `1.0.95` CLI version pin with bounded offline `--help` capability verification while passing `--no-auto-update` on every CLI invocation.
+- Preserved legacy `--no-remote --no-remote-export` flags (`legacy_no_remote`) when advertised by older CLIs, and adopted `--sync-session=off` (`sync_session_off`) plus explicit `remoteSessions` / `ahpEnvironment.acceptRemoteConnections` config checks for current GitHub Copilot CLI releases (`1.0.108`, `1.0.114`).
+- Preserved `output_transport: "copilot_jsonl_1.0.95"` under receipt `schema_version: 1` for legacy reader compatibility, while exposing `output_transport_format: "copilot_jsonl"`, `cli_version`, `remote_sync_mode`, and `disabled_plugins` additively.
+- Updated `refuse_plugins` in `tools/copilot-worker.py` to admit explicitly disabled plugins (`"enabled": false` with valid `"name"` and `"source"`), while continuing to refuse active, malformed, or ambiguous plugin metadata.
+- Updated `tests/unio-copilot.py`, `docs/integrations/COPILOT.md`, and `docs/integrations/GITHUB-COPILOT.md` for capability-based admission, `1.0.108`/`1.0.114` offline verification, legacy receipt compatibility, and regenerated embedded adapters in `unio-install.sh`.

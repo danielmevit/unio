@@ -2955,6 +2955,7 @@ ERRORS = dict(invalid_request=400, job_not_found=404, conflict=409, draft_stale=
               outcome_unknown=409, storage_unavailable=503, native_unavailable=503)
 REASONS = frozenset(('missing_scope', 'missing_validate', 'scope_violation', 'check_failed',
                      'empty_work', 'task_tampered', 'candidate_changed_during_validation',
+                     'worker_ref_mismatch', 'worker_ref_changed_during_validation',
                      'delivery_failed', 'invalid_report_artifact',
                      'budget_refused', 'reviewer_process_failed', 'unknown_verdict', 'candidate_changed_during_review'))
 WARNINGS = frozenset(('native_result_unavailable', 'native_result_invalid', 'binding_stale',
@@ -19337,7 +19338,7 @@ cat > "$CONF_DIR/lib/adapters/copilot-worker.py" <<'UNIO_COPILOT_WORKER_PY'
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
 # SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
-"""Optional GitHub Copilot CLI 1.0.95 Balanced (Auto) routine-proposal worker.
+"""Optional GitHub Copilot CLI routine-proposal worker.
 
 Text proposals only: no model tools, patch execution or retry. Delivery is the
 installed CLI's JSONL transport, not rendered text. The parent shell and the
@@ -19359,7 +19360,6 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.95"
 PROMPT_BYTES = 1048576
 OUTPUT_BYTES = 8388608
 META_BYTES = 1048576
@@ -19397,6 +19397,15 @@ CHANGE_KEYS = {"linesAdded", "linesRemoved", "filesModified"}
 AVAILABLE = ("view",)
 EXCLUDED = ("task", "list_agents", "read_agent", "write_agent", "skill", "ask_user")
 DENIED = ("read", "write", "shell", "url", "memory")
+REQUIRED_SAFETY_FLAGS = (
+    "--no-auto-update", "--model", "--auto-tier", "--max-ai-credits",
+    "--usage-output-file", "--log-dir", "--log-level", "--stream",
+    "--output-format", "--silent", "--no-custom-instructions",
+    "--no-ask-user", "--no-experimental", "--no-bash-env",
+    "--disable-builtin-mcps", "--secret-env-vars", "--disable-mcp-server",
+    "--available-tools", "--excluded-tools", "--deny-tool",
+    "--allow-all-tools",
+)
 
 
 class Refusal(Exception):
@@ -19743,14 +19752,56 @@ def metadata(cli, env, cwd, *command):
     return owned_call([cli, "--no-auto-update", *command], env, 60, cwd, output_limit=META_BYTES)
 
 
-def auto_fallback_setting(cli, env, cwd):
-    code, out, err = metadata(cli, env, cwd, "config", "continueOnAutoMode")
+def parse_cli_version(raw):
+    """Extract reported CLI version string from --version output, or 'unknown'."""
+    lines = raw.decode("utf-8", errors="replace").strip().splitlines()
+    if not lines:
+        return "unknown"
+    first = lines[0].strip()
+    prefix = "GitHub Copilot CLI "
+    if first.startswith(prefix):
+        ver = first[len(prefix):].rstrip(".")
+        if ver and identifier(ver):
+            return ver
+    return "unknown"
+
+
+def probe_capabilities(cli, env, cwd):
+    """Verify required safety controls from bounded offline --help output."""
+    code, help_raw, _ = metadata(cli, env, cwd, "--help")
+    if code or not help_raw.strip():
+        raise Refusal("unsupported_cli")
+    help_text = help_raw.decode("utf-8", errors="replace")
+    options = set(re.findall(r"--[a-z0-9-]+", help_text))
+    if any(flag not in options for flag in REQUIRED_SAFETY_FLAGS):
+        raise Refusal("missing_safety_control")
+    if "--no-remote" in options and "--no-remote-export" in options:
+        return "legacy_no_remote", ["--no-remote", "--no-remote-export"]
+    if "--sync-session" in options and re.search(r"--sync-session(?:\[=[^\]]*\boff\b[^\]]*\]|[^\n]*\boff\b)", help_text):
+        return "sync_session_off", ["--sync-session=off"]
+    raise Refusal("missing_remote_sync_control")
+
+
+def bool_config_setting(cli, env, cwd, key, enabled_refusal, invalid_refusal):
+    code, out, err = metadata(cli, env, cwd, "config", key)
     value = out.decode("utf-8", errors="replace").strip()
     if code == 1 and not value and not err.strip():
         return "unset"
     if code == 0 and value == "false":
         return "false"
-    raise Refusal("auto_fallback_enabled" if code == 0 and value == "true" else "unrecognized_auto_fallback_setting")
+    raise Refusal(enabled_refusal if code == 0 and value == "true" else invalid_refusal)
+
+
+def auto_fallback_setting(cli, env, cwd):
+    return bool_config_setting(cli, env, cwd, "continueOnAutoMode",
+                               "auto_fallback_enabled", "unrecognized_auto_fallback_setting")
+
+
+def remote_control_setting(cli, env, cwd):
+    """Ensure owner config does not enable remote steering or incoming connections."""
+    for key in ("remoteSessions", "ahpEnvironment.acceptRemoteConnections"):
+        bool_config_setting(cli, env, cwd, key,
+                            "remote_control_enabled", "unrecognized_remote_control_setting")
 
 
 def refuse_plugins(cli, env, cwd):
@@ -19761,8 +19812,19 @@ def refuse_plugins(cli, env, cwd):
         plugins = None
     if not isinstance(plugins, list):
         raise Refusal("invalid_plugin_metadata")
-    if plugins:
-        raise Refusal("plugins_present")
+    disabled = []
+    for item in plugins:
+        if not isinstance(item, dict):
+            raise Refusal("invalid_plugin_metadata")
+        name = item.get("name")
+        source = item.get("source")
+        enabled = item.get("enabled")
+        if not identifier(name) or not identifier(source) or not isinstance(enabled, bool):
+            raise Refusal("invalid_plugin_metadata")
+        if enabled:
+            raise Refusal("plugins_present")
+        disabled.append(name)
+    return sorted(disabled)
 
 
 def refuse_extensions(env):
@@ -19934,10 +19996,8 @@ def main():
         cli = os.path.realpath(cli)
         env = route_environment(parent / "unused-providers.json")
         code, version, _ = owned_call([cli, "--no-auto-update", "--version"], env, 30, parent, output_limit=4096)
-        lines = version.decode("utf-8", errors="replace").strip().splitlines()
-        # Later lines may announce an update; only the first identifies the binary.
-        if code or not lines or lines[0].strip() not in {"GitHub Copilot CLI " + VERSION, "GitHub Copilot CLI " + VERSION + "."}:
-            raise Refusal("unsupported_cli")
+        cli_version = parse_cli_version(version) if code == 0 else "unknown"
+        remote_sync_mode, remote_sync_flags = probe_capabilities(cli, env, parent)
         directory = Path(tempfile.mkdtemp(prefix="copilot-run-", dir=parent))
         receipt = directory / "receipt.json"
         proposal = directory / "proposal.md"
@@ -19945,10 +20005,12 @@ def main():
         usage = directory / "usage.json"
         stderr_path = directory / "native-stderr.log"
         record = dict(schema_version=1, started_at=date(), role="routine_proposal",
-                      transport="GitHub Copilot CLI", cli_version=VERSION, cli_sha256=file_sha256(cli),
+                      transport="GitHub Copilot CLI", cli_version=cli_version, cli_sha256=file_sha256(cli),
                       task_sha256=hashlib.sha256(data).hexdigest(), task_bytes=len(data), prompt_transport="stdin",
                       declared_outcome=outcome_declaration,
                       output_transport="copilot_jsonl_1.0.95",
+                      output_transport_format="copilot_jsonl",
+                      remote_sync_mode=remote_sync_mode,
                       budget_group="copilot", subscription="owner_reported_free", remaining_allowance="unknown",
                       requested_route=dict(name="Balanced", model="auto", auto_tier="balance"),
                       requested_effort="not_configurable_auto", effective_model="unknown", effective_ai_lab="unknown",
@@ -19976,17 +20038,20 @@ def main():
         if code:
             raise Refusal("git_init_failed")
         record["continue_on_auto_mode"] = auto_fallback_setting(cli, env, work)
-        refuse_plugins(cli, env, work)
+        if remote_sync_mode == "sync_session_off":
+            remote_control_setting(cli, env, work)
+        disabled_plugins = refuse_plugins(cli, env, work)
         refuse_extensions(env)
         names = mcp_names(cli, env, work)
-        record.update(plugins=0, extensions="none", disabled_mcp_servers=names, builtin_mcps="disabled",
+        record.update(plugins=0, disabled_plugins=disabled_plugins, extensions="none",
+                      disabled_mcp_servers=names, builtin_mcps="disabled",
                       model_tools=dict(available=list(AVAILABLE), excluded=list(EXCLUDED), denied=list(DENIED)))
         argv = [cli, "--no-auto-update", "--model", "auto", "--auto-tier", "balance",
                 "--max-ai-credits", str(args.max_ai_credits), "--usage-output-file", str(usage),
                 "--log-dir", str(directory / "native-logs"), "--log-level", "none",
                 "--stream", "off", "--output-format", "json", "--silent",
                 "--no-custom-instructions", "--no-ask-user", "--no-experimental", "--no-bash-env",
-                "--no-remote", "--no-remote-export", "--disable-builtin-mcps",
+                *remote_sync_flags, "--disable-builtin-mcps",
                 "--secret-env-vars=" + ",".join(KEEP_ENV + ("GH_TOKEN", "GITHUB_TOKEN"))]
         for name in names:
             argv.append("--disable-mcp-server=" + name)
@@ -25973,6 +26038,7 @@ docs/ADAPTIVE-LEAD-EFFORT.md.
 """
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -25997,6 +26063,15 @@ STATE_KEYS = frozenset(
     'transport codex_binary fake_efforts goal_sha256 max_requests max_mappings '
     'provider_turns policy stopped waiting workers created_at updated_at '
     'thread_lifecycle'.split())
+OPTIONAL_STATE_KEYS = frozenset(('retirement',))
+RETIREMENT_DISPOSITION = 'retired_proved_inactive'
+RETIREMENT_KEYS = frozenset(
+    'retired_at reason disposition owner_cleared session_state generation '
+    'turns_completed turns_failed requests_recorded thread_id '
+    'thread_lifecycle proof'.split())
+PROOF_KEYS = frozenset(
+    'stopped owner_matched lease_free core_state active_turn active_workers '
+    'workers_total pending_wakeups'.split())
 # Control state written before contract 0532-FIRST-TURN-PERSISTENCE has no
 # lifecycle field; it stays readable as ``legacy`` (owned) or ``eager``
 # (in-process fake) without rewriting any historical receipt.
@@ -26069,11 +26144,84 @@ def _owner_path(root):
     return _state_dir(root) / 'owner.json'
 
 
+def _validate_reason(reason):
+    if not isinstance(reason, str) or '\x00' in reason:
+        raise Refusal('invalid retirement reason')
+    try:
+        encoded = reason.encode('utf-8')
+    except UnicodeError as exc:
+        raise Refusal('invalid retirement reason') from exc
+    if not reason.strip():
+        raise Refusal('retirement reason must be non-empty')
+    if len(encoded) > pe.REASON_BOUND:
+        raise Refusal('retirement reason bound exceeded (max %d UTF-8 bytes)'
+                      % pe.REASON_BOUND)
+    return reason
+
+
+def _validate_retirement(ret, doc):
+    def refuse():
+        raise Refusal('invalid lead session retirement record')
+
+    if not isinstance(ret, dict) or set(ret) != RETIREMENT_KEYS:
+        refuse()
+    if doc.get('stopped') is not True:
+        refuse()
+    if (not isinstance(ret.get('retired_at'), str)
+            or not ret['retired_at'] or '\x00' in ret['retired_at']
+            or len(ret['retired_at'].encode('utf-8', 'replace')) > 64):
+        refuse()
+    try:
+        _validate_reason(ret.get('reason'))
+    except Refusal:
+        refuse()
+    if ret.get('disposition') != RETIREMENT_DISPOSITION:
+        refuse()
+    # `owner_cleared` is True only when the exact workspace owner record was
+    # durably removed before the claim was persisted; False marks a recorded
+    # retirement whose owner clear is not confirmed (attempt failed, or not
+    # yet reconciled). Legacy records written with True stay readable. The
+    # check is a precise type check: JSON integers 0 and 1 compare equal to
+    # False and True but are not type bool and must be refused.
+    if type(ret.get('owner_cleared')) is not bool:
+        refuse()
+    if ret.get('session_state') not in ('idle', 'terminal'):
+        refuse()
+    for key in ('generation', 'turns_completed', 'turns_failed',
+                'requests_recorded'):
+        val = ret.get(key)
+        if type(val) is not int or val < (1 if key == 'generation' else 0):
+            refuse()
+    tid = ret.get('thread_id')
+    if tid is not None and (not isinstance(tid, str) or not tid
+                            or '\x00' in tid
+                            or len(tid.encode('utf-8', 'replace')) > cx.ID_BOUND):
+        refuse()
+    if ret.get('thread_lifecycle') not in THREAD_LIFECYCLES:
+        refuse()
+    proof = ret.get('proof')
+    if not isinstance(proof, dict) or set(proof) != PROOF_KEYS:
+        refuse()
+    if (proof.get('stopped') is not True
+            or proof.get('owner_matched') is not True
+            or proof.get('lease_free') is not True
+            or proof.get('core_state') != ret['session_state']
+            or proof.get('active_turn') is not None
+            or proof.get('active_workers') != []
+            or type(proof.get('workers_total')) is not int
+            or proof['workers_total'] < 0
+            or type(proof.get('pending_wakeups')) is not int
+            or proof['pending_wakeups'] < 0):
+        refuse()
+
+
 def _validate_state(doc):
     def refuse():
         raise Refusal('invalid lead session control state')
 
-    if not isinstance(doc, dict) or set(doc) != STATE_KEYS:
+    if (not isinstance(doc, dict)
+            or not STATE_KEYS <= set(doc)
+            or not set(doc) <= (STATE_KEYS | OPTIONAL_STATE_KEYS)):
         refuse()
     for key in ('session_id', 'workspace', 'route', 'budget_label', 'model',
                 'baseline_effort', 'transport', 'goal_sha256',
@@ -26152,6 +26300,8 @@ def _validate_state(doc):
             refuse()
     if not isinstance(doc.get('policy'), dict):
         refuse()
+    if doc.get('retirement') is not None:
+        _validate_retirement(doc['retirement'], doc)
     return doc
 
 
@@ -26202,6 +26352,180 @@ def _load_owner(root):
 def _save_owner(root, session_id):
     ml._atomic_write(_owner_path(root),
                      json.dumps({'session_id': session_id}).encode('utf-8'))
+
+
+def _unlink_owner(root):
+    path = _owner_path(root)
+    if not os.path.lexists(path):
+        return
+    ml._read_owned_file(path, 4096)
+    try:
+        os.unlink(path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        raise Refusal('failed to clear retired workspace owner record') from exc
+
+
+def _mark_owner_cleared(root, state, cleared):
+    """Flip only the owner-clear claim of a persisted retirement record.
+
+    The retirement reason, disposition, proof, timestamps and every other
+    field are never rewritten. `owner_cleared` becomes True only after the
+    exact owner record was durably removed, and is reset to False whenever a
+    removal attempt failed, so a failed unlink is never reported as a durable
+    owner clearance.
+    """
+    ret = state.get('retirement')
+    if ret is None or ret.get('owner_cleared') is cleared:
+        return
+    ret['owner_cleared'] = cleared
+    _save_state(root, state)
+
+
+def _clear_exact_owner(root, state, sid, owner):
+    """Remove the workspace owner record only when it is exactly this session.
+
+    Returns True when the exact owner record was present and durably removed.
+    A newer (or absent) owner record is left alone. On any removal failure the
+    persisted retirement record is reset to `owner_cleared=false` (never
+    claim a failed unlink), the owner reservation is kept, and the original
+    refusal is re-raised with the recovery hint.
+    """
+    if not (isinstance(owner, dict) and owner.get('session_id') == sid):
+        return False
+    try:
+        _unlink_owner(root)
+    except Refusal as exc:
+        _mark_owner_cleared(root, state, False)
+        raise Refusal(
+            '%s; the retirement stays recorded with owner_cleared=false and '
+            'no durable owner clearance is claimed (the owner reservation is '
+            'kept whenever the record is still present); retry the '
+            'identical retire after recovery; a newer owner is never '
+            'touched' % exc) from exc
+    _mark_owner_cleared(root, state, True)
+    return True
+
+
+def _inspect_lease(root):
+    """Read-only non-blocking inspection of coord/.locks/lead-session.lock.
+
+    Never creates directories or lock files and never signals any PID.
+    """
+    lease_path = Path(root) / 'coord' / '.locks' / 'lead-session.lock'
+    if not os.path.lexists(lease_path):
+        return {'exists': False, 'active': False, 'unsafe': None, 'meta': None}
+    try:
+        ml.safe_path(lease_path)
+    except ml.Refusal as exc:
+        return {'exists': True, 'active': True, 'unsafe': str(exc), 'meta': None}
+    try:
+        fd = os.open(lease_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        return {'exists': True, 'active': True, 'unsafe': str(exc), 'meta': None}
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.getuid() or st.st_size > 4096):
+            return {'exists': True, 'active': True,
+                    'unsafe': 'unsafe lead lease lock file', 'meta': None}
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            meta = None
+            try:
+                raw = os.read(fd, 4096)
+                if raw.strip():
+                    parsed = json.loads(raw.decode('utf-8'))
+                    if isinstance(parsed, dict):
+                        meta = {
+                            'pid': parsed.get('pid') if type(parsed.get('pid')) is int else None,
+                            'lead_agent': parsed.get('lead_agent') if isinstance(parsed.get('lead_agent'), str) else None,
+                            'group': parsed.get('group') if isinstance(parsed.get('group'), str) else None,
+                            'acquired_at': parsed.get('acquired_at') if isinstance(parsed.get('acquired_at'), (int, float)) else None,
+                        }
+            except (OSError, ValueError, UnicodeError):
+                meta = None
+            return {'exists': True, 'active': True, 'unsafe': None, 'meta': meta}
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return {'exists': True, 'active': False, 'unsafe': None, 'meta': None}
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _lease_guard(root):
+    """Fail-closed non-blocking exclusive guard on coord/.locks/lead-session.lock.
+
+    Acquires and holds the exact native owned lease lock for the entire
+    retirement transaction (creating coord/.locks/lead-session.lock when absent
+    so concurrent admission cannot race) without signalling any process.
+    """
+    locks_dir = Path(root) / 'coord' / '.locks'
+    lease_path = locks_dir / 'lead-session.lock'
+    ml.safe_path(locks_dir)
+    try:
+        os.makedirs(locks_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise Refusal('unsafe lead lease lock path') from exc
+    ml.safe_path(locks_dir)
+    if os.path.islink(locks_dir) or not locks_dir.is_dir():
+        raise Refusal('unsafe lead lease lock path')
+    ml.safe_path(lease_path)
+    try:
+        fd = os.open(
+            lease_path,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+    except OSError as exc:
+        raise Refusal('cannot acquire lead lease lock: %s' % exc) from exc
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.getuid() or st.st_size > 4096):
+            raise Refusal('unsafe lead lease lock file')
+        try:
+            path_st = os.lstat(lease_path)
+        except OSError as exc:
+            raise Refusal('unsafe lead lease lock path') from exc
+        if path_st.st_ino != st.st_ino or path_st.st_dev != st.st_dev:
+            raise Refusal('unsafe lead lease lock file')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Refusal('local managed lead process lease is active '
+                          '(coord/.locks/lead-session.lock held)') from exc
+        except OSError as exc:
+            raise Refusal('cannot lock lead lease: %s' % exc) from exc
+        try:
+            try:
+                path_st = os.lstat(lease_path)
+            except OSError as exc:
+                raise Refusal('unsafe lead lease lock path') from exc
+            if path_st.st_ino != st.st_ino or path_st.st_dev != st.st_dev:
+                raise Refusal('unsafe lead lease lock file')
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def _require_not_retired(state):
+    if state.get('retirement') is not None:
+        raise Refusal('session %s is retired and historical; mutating '
+                      'controls are blocked' % state['session_id'])
 
 
 @contextlib.contextmanager
@@ -26893,11 +27217,29 @@ def _format_status_human(view, disp, state):
         effort_part = 'effort no active turn (policy %s%s%s)' % (
             policy_label, pending_str, last_str)
 
+    inact = view.get('inactivity') or {}
+    if view.get('retired'):
+        ret = view.get('retirement') or {}
+        if ret.get('owner_cleared') is True:
+            clear_str = 'owner record cleared (owner_cleared=true)'
+        else:
+            clear_str = ('owner clear incomplete (owner_cleared=false; the '
+                         'owner record was not durably cleared)')
+        inact_str = ', retired (reason: %s; %s)' % (ret.get('reason', ''),
+                                                    clear_str)
+    elif inact.get('retirable'):
+        inact_str = '; retirement: proved inactive (retirable)'
+    elif inact.get('missing_evidence'):
+        details = '; '.join(item['detail'] for item in inact['missing_evidence'])
+        inact_str = '; retirement blocked, missing evidence: %s' % details
+    else:
+        inact_str = ''
+
     return ('lead session %s: state %s, generation %d, %s, stopped %s, '
-            'waiting %s%s'
+            'waiting %s%s%s'
             % (state['session_id'], view['state'], view['generation'],
                effort_part, view['stopped'], _waiting_on_workers(state),
-               hist_str))
+               hist_str, inact_str))
 
 
 def _format_effort_show(disp, status):
@@ -26937,9 +27279,144 @@ def _format_effort_show(disp, status):
                 % (policy_label, ceiling, pending_str, last_str, hist_str))
 
 
+def _assess_inactivity(root, state, view, *, lease=None, owner_loaded=None):
+    """Assess whether the exact session is proved inactive without mutating state.
+
+    Zero provider calls, zero process signals. Treats a reachable local
+    process (coord/.locks/lead-session.lock) and an unproved remote turn
+    separately, and specifies which evidence is missing plus the narrower
+    supported action whenever inactivity cannot be proved.
+    """
+    sid = state['session_id']
+    if lease is None:
+        lease = _inspect_lease(root)
+    if owner_loaded is None:
+        try:
+            owner_doc = _load_owner(root)
+            owner_err = None
+        except Refusal as exc:
+            owner_doc = None
+            owner_err = str(exc)
+    else:
+        owner_doc, owner_err = owner_loaded
+
+    retired = state.get('retirement') is not None
+    lease_active = bool(lease.get('active'))
+    lease_meta = lease.get('meta') if lease_active else None
+    active_workers = [wid for wid, w in sorted(state['workers'].items())
+                      if w.get('state') != 'terminal']
+    turn = view.get('turn')
+    core_state = view.get('state')
+    provider_turn_id = _provider_turn_for(state, turn['turn_id']) if turn else None
+    unresolved_turn = None
+    if turn is not None or core_state in ('pending', 'running', 'outcome_unknown'):
+        unresolved_turn = {
+            'turn_id': turn['turn_id'] if turn else None,
+            'state': core_state,
+            'delivery': turn.get('delivery') if turn else None,
+            'provider_turn_id': provider_turn_id,
+        }
+
+    missing = []
+    if retired:
+        status = 'retired'
+        retirable = False
+        proved_inactive = True
+        narrower_action = None
+    else:
+        owner_matched = (owner_err is None and isinstance(owner_doc, dict)
+                         and owner_doc.get('session_id') == sid)
+        if owner_err is not None:
+            missing.append({
+                'code': 'owner_invalid',
+                'detail': 'workspace owner record is unreadable or invalid (%s)' % owner_err,
+                'supported_action': ('inspect coord/lead-effort/owner.json; do not '
+                                     'reset or force owner replacement'),
+            })
+        elif not owner_matched:
+            cur = owner_doc.get('session_id') if isinstance(owner_doc, dict) else None
+            detail = ('workspace owner mismatch: session is not the current '
+                      'workspace owner (current owner: %s)' % cur
+                      if cur else 'no current workspace owner record (owner.json absent)')
+            missing.append({
+                'code': 'not_current_owner',
+                'detail': detail,
+                'supported_action': ('unio lead-session status --session %s' % sid),
+            })
+        if lease_active:
+            detail = (lease['unsafe'] if lease.get('unsafe')
+                      else 'local managed lead lease (coord/.locks/lead-session.lock) is active')
+            missing.append({
+                'code': 'local_process_active',
+                'detail': detail,
+                'supported_action': ('wait for the active local managed lead command '
+                                     'to finish before stopping or retiring'),
+            })
+        if not state['stopped']:
+            missing.append({
+                'code': 'session_not_stopped',
+                'detail': 'session STOP is not set (stopped is False)',
+                'supported_action': 'unio lead-session stop --session %s' % sid,
+            })
+        if active_workers:
+            missing.append({
+                'code': 'active_workers',
+                'detail': ('registered worker(s) lack terminal receipts: %s'
+                           % ', '.join(active_workers)),
+                'supported_action': ('unio lead-session worker terminal <worker> --session %s'
+                                     % sid),
+            })
+        if unresolved_turn is not None:
+            tid = unresolved_turn['turn_id'] or 'Unknown'
+            if provider_turn_id is not None:
+                action = ('unio lead-session recover --session %s --interrupt' % sid
+                          if state['transport'] == 'owned'
+                          else 'release the held turn in the fake transport (no recover path)')
+                missing.append({
+                    'code': 'unresolved_provider_turn',
+                    'detail': ('terminal receipt missing for acknowledged turn %s '
+                               '(provider turn %s, session state %s; local lease '
+                               'free does not prove remote completion)'
+                               % (tid, provider_turn_id, core_state)),
+                    'supported_action': action,
+                })
+            else:
+                missing.append({
+                    'code': 'unacknowledged_turn_lost_receipt',
+                    'detail': ('provider turn id and terminal receipt missing for '
+                               'unacknowledged turn %s (session state %s, delivery %s; '
+                               'local lease free does not prove remote inactivity)'
+                               % (tid, core_state, unresolved_turn['delivery'])),
+                    'supported_action': ('keep owner state for inspection (`unio lead-session '
+                                         'status --session %s`, `output --session %s`); '
+                                         '`recover` cannot reconcile an unacknowledged turn'
+                                         % (sid, sid)),
+                })
+
+        retirable = not missing
+        proved_inactive = retirable
+        status = 'proved_inactive' if retirable else 'not_proved_inactive'
+        narrower_action = missing[0]['supported_action'] if missing else None
+
+    return {
+        'status': status,
+        'retirable': retirable,
+        'proved_inactive': proved_inactive,
+        'local_process_active': lease_active,
+        'lease_pid': lease_meta.get('pid') if lease_meta else None,
+        'stopped': bool(state['stopped']),
+        'active_workers': active_workers,
+        'unresolved_turn': unresolved_turn,
+        'missing_evidence': missing,
+        'narrower_action': narrower_action,
+    }
+
+
 def _session_view(root, state, session, bridge, policy):
     view = session.status(session_id=state['session_id'])
     effort_disp = _compute_effort_display(view, policy, state)
+    inactivity = _assess_inactivity(root, state, view)
+    ret = state.get('retirement')
     return {
         'session_id': state['session_id'],
         'workspace': state['workspace'],
@@ -26967,6 +27444,9 @@ def _session_view(root, state, session, bridge, policy):
         'goal_sha256': state['goal_sha256'],
         'created_at': state['created_at'], 'updated_at': state['updated_at'],
         'historical': _historical(root, state['session_id']),
+        'retired': ret is not None,
+        'retirement': dict(ret) if ret is not None else None,
+        'inactivity': inactivity,
         'effective': 'Unknown',
         'caution': CAUTION,
     }
@@ -27585,6 +28065,7 @@ def _cmd_run_owned(root, state, args, text):
 
 def _cmd_run(root, args):
     state = _load_state(root, args.session)
+    _require_not_retired(state)
     _require_owner(root, args.session)
     if state['stopped']:
         raise Refusal('lead session stopped: new turns are blocked')
@@ -27685,6 +28166,7 @@ def _cmd_recover(root, args):
     6 when it stays Unknown/in progress.
     """
     state = _load_state(root, args.session)
+    _require_not_retired(state)
     _require_owner(root, args.session)
     if state['transport'] != 'owned':
         raise Refusal('recover is supported only on the owned transport')
@@ -27700,10 +28182,14 @@ def _cmd_recover(root, args):
         turn_id = view['turn']['turn_id']
         provider_turn = _provider_turn_for(state, turn_id)
         if provider_turn is None:
-            raise Refusal('active turn has no proven provider turn id '
-                          '(unacknowledged): it can never be reconciled, '
-                          'interrupted or resent; stop this session and '
-                          'start a new one')
+            raise Refusal('active turn %s has no proven provider turn id '
+                          '(unacknowledged; missing evidence: provider_turn_id '
+                          'and terminal receipt; local lease absence does not '
+                          'prove remote inactivity): it can never be '
+                          'reconciled, interrupted or resent; stop this '
+                          'session (`unio lead-session stop --session %s`) and '
+                          'inspect with `status`/`output` before starting a new '
+                          'one' % (turn_id, state['session_id']))
         conn = cx.OwnedCodexConnection(state['codex_binary'], cwd=str(root))
         try:
             conn.initialize()
@@ -27728,14 +28214,39 @@ def _cmd_recover(root, args):
                     args.drain)
             view = session.status(session_id=state['session_id'])
             turn_status = _turn_terminal_status(view, turn_id)
+            missing_evidence = []
             if turn_status is not None:
                 outcome, code = 'reconciled', 0
             elif before is None:
                 outcome, code = 'provider_does_not_report_turn', 6
+                missing_evidence.append(
+                    'provider thread/read did not report a terminal status for '
+                    'provider turn %s on thread %s'
+                    % (provider_turn, state['thread_id']))
             elif interrupt is None:
                 outcome, code = 'still_in_progress', 6
+                missing_evidence.append(
+                    'provider thread/read still reports provider turn %s as %s '
+                    '(no terminal receipt)' % (provider_turn, before))
             else:
                 outcome, code = 'interrupt_unconfirmed', 6
+                if interrupt.get('error'):
+                    missing_evidence.append(
+                        'turn/interrupt did not produce a terminal receipt for '
+                        'provider turn %s (%s)'
+                        % (provider_turn, interrupt['error']))
+                else:
+                    missing_evidence.append(
+                        'turn/interrupt acknowledged without a terminal event or '
+                        'terminal thread/read status for provider turn %s '
+                        '(provider status: %s)'
+                        % (provider_turn, interrupt.get('provider_status')))
+            housekeeping = None
+            if turn_status == 'completed':
+                housekeeping = _clear_waiting_after_completion(
+                    root, state['session_id'])
+            inactivity = _assess_inactivity(root, state, view,
+                                            lease={'active': False})
             payload = {
                 'session_id': state['session_id'], 'turn_id': turn_id,
                 'provider_turn_id': provider_turn,
@@ -27743,17 +28254,26 @@ def _cmd_recover(root, args):
                 'provider_status_before': before, 'turn_status': turn_status,
                 'outcome': outcome, 'interrupt': interrupt,
                 'turn_starts': 0, 'provider_exited': conn.exited,
+                'missing_evidence': missing_evidence,
+                'inactivity': inactivity,
                 'note': ('no turn was started or resent; an unresolved turn '
-                         'stays active (Unknown); rerun with --interrupt to '
-                         'request turn/interrupt for this exact turn'
+                         'stays active (Unknown); missing evidence: %s; rerun '
+                         'with --interrupt to request turn/interrupt for this '
+                         'exact turn' % '; '.join(missing_evidence)
                          if code else 'provider terminal recorded'),
                 'effective': 'Unknown', 'caution': CAUTION,
             }
             if conn.exited:
                 payload['stderr_tail'] = conn.stderr_tail()
+            if housekeeping:
+                payload['warning'] = housekeeping
+            missing_note = ('; missing evidence: ' + '; '.join(missing_evidence)
+                            if missing_evidence else '')
+            warning_note = ('; warning: ' + housekeeping) if housekeeping else ''
             _emit(args, payload, 'recover %s: %s (provider status before %s, '
-                                 'turn status %s)'
-                  % (turn_id, outcome, before, turn_status))
+                                 'turn status %s)%s%s'
+                  % (turn_id, outcome, before, turn_status, missing_note,
+                     warning_note))
             return code
         finally:
             conn.close()
@@ -27788,6 +28308,7 @@ def _cmd_effort(root, args):
     with _control_guard(root, args.session):
         _require_owner(root, args.session)
         state = _load_state(root, args.session)
+        _require_not_retired(state)
         session, bridge, rpc, policy, wrapper = _open(root, state)
         if args.control == 'auto':
             policy.set_auto(args.reason)
@@ -27815,6 +28336,7 @@ def _cmd_worker(root, args):
     with _control_guard(root, args.session):
         _require_owner(root, args.session)
         state = _load_state(root, args.session)
+        _require_not_retired(state)
         session, bridge, rpc, policy, wrapper = _open(root, state)
         if args.control == 'register':
             if not ml.LABEL.fullmatch(args.worker):
@@ -27823,6 +28345,11 @@ def _cmd_worker(root, args):
                 raise Refusal('worker already registered: ' + args.worker)
             if len(state['workers']) >= MAX_WORKERS:
                 raise Refusal('worker registry bound exceeded')
+            # Clear an obsolete persisted waiting flag (every prior worker is
+            # terminal and no wakeup remains) so registration alone without
+            # `worker wait` never resurrects stale waiting intent.
+            if state['waiting'] and not _waiting_on_workers(state):
+                state['waiting'] = False
             state['workers'][args.worker] = {'state': 'registered',
                                             'updated_at': _now()}
             human = 'worker registered: ' + args.worker
@@ -27850,7 +28377,7 @@ def _cmd_worker(root, args):
             'worker': getattr(args, 'worker', None),
             'workers': {wid: dict(w) for wid, w in
                         state['workers'].items()},
-            'waiting': state['waiting'],
+            'waiting': _waiting_on_workers(state),
             'pending_wakeups': policy.pending_wakeups(),
             'stopped': state['stopped'], 'effective': 'Unknown',
         }
@@ -27862,6 +28389,7 @@ def _cmd_stop(root, args):
     with _control_guard(root, args.session):
         _require_owner(root, args.session)
         state = _load_state(root, args.session)
+        _require_not_retired(state)
         session, bridge, rpc, policy, wrapper = _open(root, state)
         state['stopped'] = True
         _persist(root, state, policy, bridge, session)
@@ -27874,6 +28402,134 @@ def _cmd_stop(root, args):
         }
         _emit(args, payload, 'lead session stopped: new turns are blocked; '
                               'workers keep running; no automatic resume')
+    return 0
+
+
+def _cmd_retire(root, args):
+    """Explicitly retire an exact proved-inactive managed lead session.
+
+    Reuses the exact owner record, owned lease lock, per-session control
+    lock, terminal receipts and core history. Zero provider calls, zero
+    process signals and no new session creation. Refuses on any live,
+    active-worker, unacknowledged/lost-receipt, unresolved-turn, invalid,
+    or conflicting owner state; repeated identical disposition is safe.
+
+    The retirement is persisted with ``owner_cleared=false`` before the
+    owner record is touched; the claim becomes ``true`` only after the exact
+    owner record was durably removed, so a failed unlink never reports a
+    durable owner clearance and keeps the owner reservation until recovery.
+    """
+    sid = args.session
+    if not isinstance(sid, str) or not ml.SESSION_ID.fullmatch(sid):
+        raise Refusal('invalid session id')
+    reason = _validate_reason(args.reason)
+    with _lease_guard(root):
+        with _owner_guard(root):
+            try:
+                owner = _load_owner(root)
+            except Refusal:
+                raise
+            with _control_guard(root, sid):
+                state = _load_state(root, sid)
+                session, bridge, rpc, policy, wrapper = _open(root, state)
+                view = session.status(session_id=sid)
+                existing = state.get('retirement')
+                already_retired = existing is not None
+                if already_retired:
+                    if existing['reason'] != reason:
+                        raise Refusal(
+                            'session %s is already retired with a different '
+                            'reason (%r); keeping existing disposition'
+                            % (sid, existing['reason']))
+                    # Reconcile only the exact old owner after a retry or a
+                    # crash between the storage operations; a newer owner is
+                    # left untouched.
+                    _clear_exact_owner(root, state, sid, owner)
+                else:
+                    inactivity = _assess_inactivity(
+                        root, state, view,
+                        lease={'active': False, 'meta': None},
+                        owner_loaded=(owner, None))
+                    if not inactivity['retirable']:
+                        details = '; '.join(
+                            item['detail']
+                            for item in inactivity['missing_evidence'])
+                        action = inactivity['narrower_action']
+                        raise Refusal(
+                            'cannot retire session %s: missing evidence: %s; '
+                            'narrower supported action: %s'
+                            % (sid, details, action))
+                    retirement = {
+                        'retired_at': _now(),
+                        'reason': reason,
+                        'disposition': RETIREMENT_DISPOSITION,
+                        # The clear is NOT claimed yet: the retirement is
+                        # persisted first and owner_cleared becomes True only
+                        # after the exact owner record was durably removed.
+                        'owner_cleared': False,
+                        'session_state': view['state'],
+                        'generation': view['generation'],
+                        'turns_completed': view['turns_completed'],
+                        'turns_failed': view['turns_failed'],
+                        'requests_recorded': view['requests_recorded'],
+                        'thread_id': state['thread_id'],
+                        'thread_lifecycle': state['thread_lifecycle'],
+                        'proof': {
+                            'stopped': True,
+                            'owner_matched': True,
+                            'lease_free': True,
+                            'core_state': view['state'],
+                            'active_turn': None,
+                            'active_workers': [],
+                            'workers_total': len(state['workers']),
+                            'pending_wakeups': policy.pending_wakeups(),
+                        },
+                    }
+                    state['retirement'] = retirement
+                    _save_state(root, state)
+                    # Exact owner matching was proved by the inactivity
+                    # assessment above (owner_loaded); clear only that record.
+                    if not _clear_exact_owner(root, state, sid, owner):
+                        raise Refusal(
+                            'workspace owner mismatch: session %s is not the '
+                            'current workspace owner; the retirement stays '
+                            'recorded with owner_cleared=false' % sid)
+                inactivity = _assess_inactivity(
+                    root, state, view, lease={'active': False, 'meta': None})
+                retirement_view = dict(state['retirement'])
+                owner_cleared = retirement_view.get('owner_cleared') is True
+                if owner_cleared:
+                    clear_note = ('owner record cleared (owner_cleared=true)')
+                else:
+                    clear_note = ('owner clear incomplete (owner_cleared=false): '
+                                  'this retirement did not durably clear the '
+                                  'owner record')
+                payload = {
+                    'session_id': sid,
+                    'retired': True,
+                    'already_retired': already_retired,
+                    'idempotent_replay': already_retired,
+                    'historical': _historical(root, sid),
+                    'owner_cleared': owner_cleared,
+                    'stopped': state['stopped'],
+                    'project_stop_active': lp.is_project_stop_active(root),
+                    'state': view['state'],
+                    'generation': view['generation'],
+                    'thread_id': state['thread_id'],
+                    'thread_lifecycle': state['thread_lifecycle'],
+                    'turns_completed': view['turns_completed'],
+                    'turns_failed': view['turns_failed'],
+                    'requests_recorded': view['requests_recorded'],
+                    'retirement': retirement_view,
+                    'inactivity': inactivity,
+                    'effective': 'Unknown',
+                    'caution': CAUTION,
+                }
+                suffix = (' (already retired; identical disposition)'
+                          if already_retired else '')
+                _emit(args, payload,
+                      'lead session retired: %s (state %s, reason: %s; %s)%s'
+                      % (sid, view['state'], reason, clear_note, suffix))
     return 0
 
 
@@ -28003,6 +28659,17 @@ def build_parser():
                                       'killing workers; never auto-resumes')
     stop.add_argument('--session', default=None)
     stop.add_argument('--json', action='store_true')
+
+    retire = sub.add_parser(
+        'retire',
+        help='explicitly retire an exact proved-inactive managed lead session '
+             'without creating a new session (zero provider calls; keeps '
+             'history, evidence and STOP)')
+    retire.add_argument('--session', required=True,
+                        help='exact managed lead session id to retire')
+    retire.add_argument('--reason', required=True,
+                        help='bounded non-empty retirement reason (1..256 UTF-8 bytes)')
+    retire.add_argument('--json', action='store_true')
 
     output = sub.add_parser('output', help='read the bounded output journal')
     output.add_argument('--after', type=int, default=0)
@@ -28234,6 +28901,8 @@ def main(argv=None):
         return _cmd_worker(root, args)
     if args.command == 'stop':
         return _cmd_stop(root, args)
+    if args.command == 'retire':
+        return _cmd_retire(root, args)
     if args.command == 'output':
         return _cmd_output(root, args)
     if args.command == 'auto':
@@ -34678,6 +35347,7 @@ unio lead-session status [--json]
 unio lead-session effort show|auto|manual low|xhigh|request low|xhigh [--reason R]
 unio lead-session worker register ID|wait|terminal ID [--json]
 unio lead-session stop [--json]
+unio lead-session retire --session ID --reason TEXT [--json]
 unio lead-session output [--after N] [--limit N] [--json]
 # existing-session attach (experimental). NOTE the nesting: the command
 # is `lead-session attach`; its `attach` subcommand performs the INITIAL
@@ -34815,7 +35485,11 @@ thread:
 1. It passes normal admission (project STOP refuses), then opens one owned
    process, resumes the exact thread and reads the provider's own turn
    status.
-2. A terminal provider status is recorded (exit 0).
+2. A terminal provider status is recorded (exit 0); when `completed` is
+   recorded, best-effort post-completion waiting-flag cleanup runs under the
+   short control lock (adding a housekeeping warning on contention without
+   failing the reconciled result; `failed` and `interrupted` keep existing
+   behavior).
 3. If the provider still reports the turn in progress, plain `recover`
    changes nothing (exit 6). `recover --interrupt` sends one
    `turn/interrupt` for that exact turn, drains terminal events for
@@ -34857,11 +35531,45 @@ contradicting activity) is never restored.
   is pending for the next turn only (a newer request replaces an older
   pending one; manual clears it). Both accept only `low` or `xhigh` in
   this first interface; `medium` and `high` refuse.
-- `worker register` records a worker; `worker wait` marks the lead as
-  waiting; `worker terminal` records one terminal event and queues one
-  review wakeup. Duplicate terminal events for the same worker refuse.
+- `worker register` records a worker (clearing any obsolete persisted
+  `waiting` flag when every existing worker is terminal and no wakeup
+  remains, so registration alone without `worker wait` never resurrects a
+  stale wait while genuine active waits and pending wakeups stay intact);
+  `worker wait` marks the lead as waiting; `worker terminal` records one
+  terminal event and queues one review wakeup. Duplicate terminal events
+  for the same worker refuse.
 - `stop` sets STOP. Workers keep running; new turns refuse; there is no
   automatic or manual resume in this slice.
+- `retire --session ID --reason TEXT` explicitly retires an exact
+  proved-inactive session without starting a new session (zero provider
+  calls, zero process signals, no force/override option). It reuses the
+  recorded `coord/lead-effort/owner.json`, `coord/.locks/lead-session.lock`,
+  `coord/lead-effort/owner.lock`, `coord/lead-effort/<session>.lock`,
+  worker terminal receipts, and core turn state: retirement succeeds only
+  when the session is the current owner, the owned lease is free, session
+  `stopped` is true, every registered worker has a terminal receipt, and
+  no turn is `pending`, `running`, or `outcome_unknown`. `status` and
+  `recover` report which evidence is missing and the narrower supported
+  action whenever inactivity cannot be proved (treating an active local
+  lease and an unproved remote/unacknowledged turn separately).
+  The retirement is persisted with `owner_cleared=false` before the owner
+  record is touched; `coord/lead-effort/owner.json` is removed only when it
+  still names exactly this session, and `owner_cleared` becomes `true` only
+  after that removal (unlink plus directory sync) succeeded. A failed unlink
+  keeps the owner reservation, refuses with the original failure, and leaves
+  the record at `owner_cleared=false` — a failed attempt never claims durable
+  owner clearance. If the failure happens after the unlink (directory sync),
+  the file may be visibly absent but durability stays Unknown and the record
+  still reports `owner_cleared=false`; `status` and the `retire` report make
+  this incomplete clear explicit. An identical retry (or a crash between the
+  two storage writes) reconciles only the exact old owner; a newer owner is
+  left untouched. Retiring keeps `<session>.json`,
+  `coord/sessions/<session>.json`/`.jsonl` (conversation, partial output,
+  control choices, `Unknown` outcomes), session `stopped`, `coord/STOP`,
+  and account mappings intact; the historical session remains readable via
+  `--session`, and repeated identical `retire` calls are idempotent.
+  A later `start` follows normal owner, budget, and STOP checks. Event-driven
+  AUTO, Ocy, rollout, and desktop remain separate.
 - `recover` reconciles, and with `--interrupt` interrupts, one proven
   stale turn on the same thread (see below).
 - `output` reads the bounded ordered journal with explicit gap and
@@ -34872,7 +35580,11 @@ contradicting activity) is never restored.
 - `coord/lead-effort/owner.json` records the one managed lead session per
   workspace. A second `start` refuses while the recorded session is live;
   a stopped session may be replaced by an explicit new start. Unknown or
-  mismatched ownership refuses every control operation.
+  mismatched ownership refuses every control operation. `retire` removes this
+  record only when it names exactly the retired session, and the session's
+  retirement record reports `owner_cleared=true` only after that removal was
+  confirmed durable (`false` means the clear is incomplete or its durability
+  is Unknown, and the reservation is kept whenever the record is present).
 - Project STOP (`coord/STOP`), real installed off holds with expiry semantics
   (`$UNIO_CONF_DIR/off/<agent>`, `$HOME/.config/unio/off/<agent>`), read-only
   compatibility observation of `coord/off/<agent>`, and initialized project policy
@@ -46079,7 +46791,11 @@ startup_refuse_report() { # $1=root $2=worker $3=task $4=agent $5=phase [$6=reas
     [ -n "$gd" ] && printf '  gitdir: %s\n' "$gd"
     echo '  No provider was started: no admission, no slot, no owner grant, no retry.'
     echo '  This is a Git startup refusal, not a budget, quota or code-quality failure.'
-    echo '  Actionable: inspect the worktree lock (or gitdir) manually, confirm no Git writer is active, then run again.'
+    if [ "$phase" = "worker-ref" ]; then
+      echo "  Actionable: inspect the worktree branch/HEAD manually (expected agent/$worker), then run again."
+    else
+      echo '  Actionable: inspect the worktree lock (or gitdir) manually, confirm no Git writer is active, then run again.'
+    fi
   } >> "$dir/$task.md" 2>/dev/null || true
   {
     echo
@@ -46087,6 +46803,60 @@ startup_refuse_report() { # $1=root $2=worker $3=task $4=agent $5=phase [$6=reas
     printf 'Provider not started: refused at pre-provider Git startup (phase=%s); no admission, slot, owner grant or retry was consumed; not a budget/quota failure.\n' "$phase"
     [ -n "$reason" ] && printf '%s\n' "$reason"
   } >> "$dir/$task.log" 2>/dev/null || true
+}
+
+json_str_encode() { # $1=raw string -> stdout: one bounded, valid UTF-8/ASCII JSON string literal
+  # Uses Python's stdlib json.dumps with UTF-8 'replace' decoding so valid UTF-8
+  # round-trips exactly on JSON decode while non-UTF-8 bytes become U+FFFD
+  # (\ufffd) instead of emitting raw non-UTF-8 bytes into ledger.jsonl.
+  # Falls back to a safe JSON string literal if Python fails so optional ref
+  # display never damages the ledger or skips established events.
+  local encoded=""
+  if encoded=$(printf '%s' "$1" | python3 -I -S -B -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8", errors="replace"), ensure_ascii=True))' 2>/dev/null) && [ -n "$encoded" ]; then
+    printf '%s' "$encoded"
+    return 0
+  fi
+  printf '"<unencodable>"'
+}
+
+worker_ref_check() { # $1=wt $2=worker -> sets REPLY_REF_STATUS, REPLY_REF_OBSERVED, REPLY_REF_DETAIL
+  local wt="$1" worker="$2"
+  local expected="refs/heads/agent/$worker"
+  local head_ref="" head_rc=0 sha=""
+  REPLY_REF_STATUS="unreadable"
+  REPLY_REF_OBSERVED="unreadable"
+  REPLY_REF_DETAIL=""
+  head_ref=$(git -C "$wt" symbolic-ref -q HEAD 2>/dev/null) || head_rc=$?
+  if [ "$head_rc" -eq 0 ] && [ -n "$head_ref" ]; then
+    if [ "$head_ref" = "$expected" ]; then
+      # symbolic-ref succeeds on an unborn branch too: only a resolvable
+      # commit proves the expected ref actually carries the work.
+      if sha=$(git -C "$wt" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) && [ -n "$sha" ]; then
+        REPLY_REF_STATUS="ok"
+        REPLY_REF_OBSERVED="agent/$worker"
+        REPLY_REF_DETAIL=""
+        return 0
+      fi
+      REPLY_REF_STATUS="unborn"
+      REPLY_REF_OBSERVED="agent/$worker"
+      REPLY_REF_DETAIL="worker '$worker' branch 'agent/$worker' has no commit (unborn HEAD), expected a commit on 'agent/$worker'"
+      return 1
+    fi
+    REPLY_REF_STATUS="wrong_branch"
+    REPLY_REF_OBSERVED="${head_ref#refs/heads/}"
+    REPLY_REF_DETAIL="worker '$worker' is on branch '$REPLY_REF_OBSERVED', expected 'agent/$worker'"
+    return 1
+  fi
+  if [ "$head_rc" -eq 1 ] && sha=$(git -C "$wt" rev-parse --short --verify -q 'HEAD^{commit}' 2>/dev/null) && [ -n "$sha" ]; then
+    REPLY_REF_STATUS="detached"
+    REPLY_REF_OBSERVED="detached@$sha"
+    REPLY_REF_DETAIL="worker '$worker' is on detached HEAD ($sha), expected branch 'agent/$worker'"
+    return 1
+  fi
+  REPLY_REF_STATUS="unreadable"
+  REPLY_REF_OBSERVED="unreadable"
+  REPLY_REF_DETAIL="worker '$worker' HEAD ref is unreadable, expected branch 'agent/$worker'"
+  return 1
 }
 
 policy_text_label() { # $1=label; same rejection rules as the policy checker
@@ -47259,475 +48029,492 @@ def main(argv):
 
 import base64, json, zlib
 BUNDLED_ADAPTERS = json.loads(zlib.decompress(base64.b64decode(
-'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'
-'9siZ'
+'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'
 )))
 __file__ = str(Path(sys.argv[2]) / "lib/adapters/adapter-contract.py")
 if len(sys.argv)>3 and sys.argv[3]:
@@ -47892,6 +48679,11 @@ cmd_run() {
       "Git index is busy or held by an unmanaged process ($gd/index.lock exists). Unio will not remove an existing lock; inspect manually and ensure no Git writer is active before removing it." "$gd"
     die "Git index is busy or held by an unmanaged process ($gd/index.lock exists). Unio will not remove an existing lock; inspect manually and ensure no Git writer is active before removing it."
   fi
+  if ! worker_ref_check "$wt" "$worker"; then
+    startup_refuse_report "$root" "$worker" "$task" "$agent" worker-ref \
+      "$REPLY_REF_DETAIL (status=$REPLY_REF_STATUS, observed=$REPLY_REF_OBSERVED, expected=agent/$worker)" "$gd"
+    die "$REPLY_REF_DETAIL"
+  fi
 
   # efficiency guard: a worker branch behind the base builds against stale
   # code and usually wastes the whole run. Warn, or auto-sync if asked.
@@ -48046,16 +48838,26 @@ cmd_run() {
   [ "$dur" -lt 0 ] && dur=0            # clock source changed mid-run
   # a big gap between the two means the machine slept while the run was open
   [ $(( wallsec - dur )) -gt 60 ] && suspended=1
-  # A failed snapshot (e.g. the worker left a FIFO) must not lose the worker's
-  # real exit, its report or its ledger line: record what is known, mark the
-  # evidence unbound, and finish the receipts before returning nonzero.
-  local snap_failed=0 record_failed=0
-  if revision_after=$(quality snapshot "$root" "$worker" "$task"); then
+  # A failed snapshot (e.g. the worker left a FIFO) or wrong worker ref must not
+  # lose the worker's real exit, its report or its ledger line: record what is
+  # known, mark the evidence unbound, and finish the receipts before returning nonzero.
+  local snap_failed=0 record_failed=0 ref_failed=0 ref_status="ok" ref_observed="agent/$worker" ref_detail=""
+  if ! worker_ref_check "$wt" "$worker"; then
+    ref_failed=1
+    ref_status="$REPLY_REF_STATUS"
+    ref_observed="$REPLY_REF_OBSERVED"
+    ref_detail="$REPLY_REF_DETAIL"
+  fi
+  if [ "$ref_failed" = 0 ] && revision_after=$(quality snapshot "$root" "$worker" "$task"); then
     quality update "$root" "$worker" "$task" end "$revision_after" "$rc" || record_failed=1
   else
-    snap_failed=1
+    [ "$ref_failed" = 1 ] || snap_failed=1
     quality update "$root" "$worker" "$task" end-unbound "$revision_before" "$rc" || record_failed=1
-    echo "!! post-run snapshot failed — exit=$rc is recorded, but the result is not bound to the current worktree and is not ready; fix the worktree, then run again" >&2
+    if [ "$ref_failed" = 1 ]; then
+      echo "!! post-run worker ref check failed (status=$ref_status, observed=$ref_observed, expected=agent/$worker, original_exit=$rc) — $ref_detail; result is unbound and not ready" >&2
+    else
+      echo "!! post-run snapshot failed — exit=$rc is recorded, but the result is not bound to the current worktree and is not ready; fix the worktree, then run again" >&2
+    fi
   fi
   [ "$record_failed" = 0 ] || echo "!! could not persist the structured result for '$task' — see the error above" >&2
   local wt_state=""
@@ -48114,6 +48916,7 @@ cmd_run() {
     [ "$suspended" = 1 ] && echo "!! machine slept mid-run: ${wallsec}s wall clock, ${dur}s actually working" \
                                  "— don't leave background runs open overnight"
     [ "$snap_failed" = 1 ] && echo "!! post-run snapshot failed — exit=$rc recorded; structured result unbound and not ready"
+    [ "$ref_failed" = 1 ] && echo "!! post-run worker ref mismatch (status=$ref_status, observed=$ref_observed, expected=agent/$worker, original_exit=$rc) — $ref_detail; structured result unbound and not ready"
     echo
     echo "### git status (branch, staged/unstaged)"
     [ -z "$wt_state" ] || printf '%s\n' "$wt_state"
@@ -48139,8 +48942,8 @@ cmd_run() {
   [ -z "$limit_warning" ] || echo "$limit_warning" >&2
   rm -f "$norm"
 
-  ledger_add "$root" "$(printf '{"event":"run","ts":"%s","task":"%s","worker":"%s","agent":"%s","exit":%d,"duration_s":%d,"wall_s":%d,"suspended":%d,"snapshot_failed":%d,"commits":%d,"files":%d,"insertions":%d,"deletions":%d,"uncommitted":%d,"wall":%d}' \
-    "$(date -Is)" "$task" "$worker" "$agent" "$rc" "$dur" "$wallsec" "$suspended" "$snap_failed" "$commits" "$files" "$ins" "$dels" "$unc" "$wall")"
+  ledger_add "$root" "$(printf '{"event":"run","ts":"%s","task":"%s","worker":"%s","agent":"%s","exit":%d,"duration_s":%d,"wall_s":%d,"suspended":%d,"snapshot_failed":%d,"worker_ref_failed":%d,"worker_ref_status":"%s","worker_ref_observed":%s,"commits":%d,"files":%d,"insertions":%d,"deletions":%d,"uncommitted":%d,"wall":%d}' \
+    "$(date -Is)" "$task" "$worker" "$agent" "$rc" "$dur" "$wallsec" "$suspended" "$snap_failed" "$ref_failed" "$ref_status" "$(json_str_encode "$ref_observed")" "$commits" "$files" "$ins" "$dels" "$unc" "$wall")"
 
   if [ "$suspended" = 1 ]; then
     echo "exit=$rc duration=${dur}s (machine slept — ${wallsec}s wall) — report: $report"
@@ -48148,8 +48951,8 @@ cmd_run() {
     echo "exit=$rc duration=${dur}s — report: $report"
   fi
   local verify_rc=0
-  if [ "$snap_failed" = 1 ] || [ "$record_failed" = 1 ]; then
-    verify_rc=2   # no trustworthy revision to verify against
+  if [ "$snap_failed" = 1 ] || [ "$ref_failed" = 1 ] || [ "$record_failed" = 1 ]; then
+    verify_rc=2   # no trustworthy revision/ref to verify against
   elif [ "${UNIO_AUTO_VERIFY:-0}" = "1" ]; then
     # Keep the same lock across automatic validation; no new run may intervene.
     cmd_verify "$worker" "$task" locked || verify_rc=$?
@@ -48662,9 +49465,17 @@ cmd_verify() {
     export UNIO_DELIVERY_DIR="$deliv_dest"
     export UNIO_DELIVERY_BINDING="$deliv_binding"
   fi
+  local ref_before_failed=0 ref_after_failed=0 ref_status="ok" ref_observed="agent/$worker" ref_detail=""
+  if ! worker_ref_check "$wt" "$worker"; then
+    ref_before_failed=1
+    ref_status="$REPLY_REF_STATUS"
+    ref_observed="$REPLY_REF_OBSERVED"
+    ref_detail="$REPLY_REF_DETAIL"
+  fi
+
   local vrun=0 vfail=0 vout="" cmd out rc
   while IFS= read -r line; do
-    [ "$delivery_failed" = 0 ] || break
+    [ "$delivery_failed" = 0 ] && [ "$ref_before_failed" = 0 ] || break
     case "$line" in '$ '*) ;; *) continue;; esac
     cmd="${line#\$ }"
     vrun=$((vrun+1))
@@ -48704,16 +49515,17 @@ cmd_verify() {
   fi
 
   local verdict="PASS" ret=0
-  if [ "$scope" = "VIOLATION" ] || [ "$vfail" -gt 0 ] || [ "$empty" = 1 ] || [ "$tampered" = 1 ] || [ "$report_failed" = 1 ] || [ "$delivery_failed" = 1 ]; then verdict="FAIL"; ret=1; fi
+  if [ "$scope" = "VIOLATION" ] || [ "$vfail" -gt 0 ] || [ "$empty" = 1 ] || [ "$tampered" = 1 ] || [ "$report_failed" = 1 ] || [ "$delivery_failed" = 1 ] || [ "$ref_before_failed" = 1 ]; then verdict="FAIL"; ret=1; fi
   local reasons=""
   [ "$scope" != "UNCHECKED" ] || reasons="missing_scope"
-  [ "$vrun" -gt 0 ] || [ "$delivery_failed" = 1 ] || reasons="${reasons:+$reasons,}missing_validate"
+  [ "$vrun" -gt 0 ] || [ "$delivery_failed" = 1 ] || [ "$ref_before_failed" = 1 ] || reasons="${reasons:+$reasons,}missing_validate"
   [ "$scope" != "VIOLATION" ] || reasons="${reasons:+$reasons,}scope_violation"
   [ "$vfail" -eq 0 ] || reasons="${reasons:+$reasons,}check_failed"
   [ "$empty" != 1 ] || reasons="${reasons:+$reasons,}empty_work"
   [ "$report_failed" = 0 ] || reasons="${reasons:+$reasons,}invalid_report_artifact"
   [ "$delivery_failed" = 0 ] || reasons="${reasons:+$reasons,}delivery_failed"
   [ "$tampered" != 1 ] || reasons="${reasons:+$reasons,}task_tampered"
+  [ "$ref_before_failed" = 0 ] || reasons="${reasons:+$reasons,}worker_ref_mismatch"
   if [ "$ret" = 0 ] && { [ "$scope" = "UNCHECKED" ] || [ "$vrun" = 0 ]; }; then
     verdict="INCOMPLETE"; ret=2
   fi
@@ -48723,12 +49535,25 @@ cmd_verify() {
     reasons="${reasons:+$reasons,}candidate_changed_during_validation"
     if [ "$ret" = 0 ]; then verdict="INCOMPLETE"; ret=2; fi
   fi
+  if [ "$ref_before_failed" = 0 ] && ! worker_ref_check "$wt" "$worker"; then
+    ref_after_failed=1
+    ref_status="$REPLY_REF_STATUS"
+    ref_observed="$REPLY_REF_OBSERVED"
+    ref_detail="$REPLY_REF_DETAIL"
+    verdict="FAIL"; ret=1
+    reasons="${reasons:+$reasons,}worker_ref_changed_during_validation"
+  fi
   local validation_state
   case "$verdict" in PASS) validation_state=passed;; FAIL) validation_state=failed;; *) validation_state=incomplete;; esac
   quality update "$root" "$worker" "$task" validation "$revision_before" "$validation_state" "$scope" "$vrun" "$vfail" "$reasons" || return $?
 
   local pcount; pcount=$(printf '%s\n' "$changed" | grep -c .) || true
   echo "== verify $worker / $task =="
+  if [ "$ref_before_failed" = 1 ] || [ "$ref_after_failed" = 1 ]; then
+    echo "ref      : MISMATCH ($ref_status: observed=$ref_observed, expected=agent/$worker)"
+  else
+    echo "ref      : OK (agent/$worker)"
+  fi
   case "$scope" in
     OK)        echo "scope    : OK (${#pats[@]} pattern(s))";;
     UNCHECKED) echo "scope    : UNCHECKED — no '- path' lines under '## Allowed scope'";;
@@ -48740,22 +49565,27 @@ cmd_verify() {
       echo "warning  : $w"
     done
   fi
-  if [ "$delivery_failed" = 1 ] && [ "$vrun" -eq 0 ]; then echo "validate : blocked — required delivery failed preflight"
+  if [ "$ref_before_failed" = 1 ] && [ "$vrun" -eq 0 ]; then echo "validate : blocked — worker ref mismatch ($ref_status: observed=$ref_observed, expected=agent/$worker)"
+  elif [ "$delivery_failed" = 1 ] && [ "$vrun" -eq 0 ]; then echo "validate : blocked — required delivery failed preflight"
   elif [ "$vrun" -eq 0 ]; then echo "validate : none — no '\$ ' command lines under '## Validate'"
   else echo "validate : $((vrun-vfail))/$vrun passed"; printf '%s' "$vout"; fi
   echo "changes  : commits=$commits, paths touched=$pcount"
   [ "$empty" = 1 ] && echo "!! EMPTY — no commits and no uncommitted changes: no-op or overclaim"
   [ "$tampered" = 1 ] && echo "!! TAMPERED — the task file changed after the run; the scope enforced here is not the scope that was dispatched"
   [ "$delivery_failed" = 1 ] && echo "!! DELIVERY FAILED — required delivery incomplete, changed, or unsafe: $delivery_error"
+  [ "$ref_before_failed" = 1 ] && echo "!! WORKER REF MISMATCH — $ref_detail (status=$ref_status, observed=$ref_observed, expected=agent/$worker)"
+  [ "$ref_after_failed" = 1 ] && echo "!! WORKER REF CHANGED DURING VALIDATION — $ref_detail (status=$ref_status, observed=$ref_observed, expected=agent/$worker)"
   echo "verdict  : $verdict"
   [ -z "$reasons" ] || echo "reasons  : $reasons"
 
   {
     echo
-    echo "### verify $(date -Is) — worker=$worker scope=$scope validate=$((vrun-vfail))/$vrun empty=$empty verdict=$verdict"
+    echo "### verify $(date -Is) — worker=$worker ref=$ref_status scope=$scope validate=$((vrun-vfail))/$vrun empty=$empty verdict=$verdict"
     [ -z "$reasons" ] || echo "reasons: $reasons"
     [ "$tampered" = 1 ] && echo "!! task file changed since the run — the scope being enforced is not the scope that was dispatched"
     [ "$delivery_failed" = 1 ] && echo "!! DELIVERY FAILED — $delivery_error"
+    [ "$ref_before_failed" = 1 ] && echo "!! WORKER REF MISMATCH — $ref_detail (status=$ref_status, observed=$ref_observed, expected=agent/$worker)"
+    [ "$ref_after_failed" = 1 ] && echo "!! WORKER REF CHANGED DURING VALIDATION — $ref_detail (status=$ref_status, observed=$ref_observed, expected=agent/$worker)"
     if [ ${#scope_warnings[@]} -gt 0 ]; then
       local w
       for w in "${scope_warnings[@]:0:10}"; do
@@ -48766,8 +49596,8 @@ cmd_verify() {
     [ -n "$vout" ] && printf '%s' "$vout"
   } >> "$root/coord/reports/$task.md"
 
-  ledger_add "$root" "$(printf '{"event":"verify","ts":"%s","task":"%s","worker":"%s","scope":"%s","validate_run":%d,"validate_failed":%d,"commits":%d,"empty":%d,"tampered":%d,"verdict":"%s"}' \
-    "$(date -Is)" "$task" "$worker" "$scope" "$vrun" "$vfail" "$commits" "$empty" "$tampered" "$verdict")"
+  ledger_add "$root" "$(printf '{"event":"verify","ts":"%s","task":"%s","worker":"%s","ref_status":"%s","ref_observed":%s,"scope":"%s","validate_run":%d,"validate_failed":%d,"commits":%d,"empty":%d,"tampered":%d,"verdict":"%s"}' \
+    "$(date -Is)" "$task" "$worker" "$ref_status" "$(json_str_encode "$ref_observed")" "$scope" "$vrun" "$vfail" "$commits" "$empty" "$tampered" "$verdict")"
 
   return "$ret"
 }
@@ -52030,6 +52860,17 @@ work policy (native per-group slots; workflow_enforcement=native_workflows)
                                       one shared-lead admission, 15-minute expiry
   unio lead-budget show        show bounded consent history
   unio lead-budget revoke <id> revoke unused consent; capacity unchanged
+  unio onboard [--answers FILE] [--json]
+                                     read-only quick-onboarding plan: four
+                                     basic questions in owner order (tools,
+                                     lead, goal, preferred pace), then a
+                                     current-versus-proposed workflow,
+                                     exact native commands and a copyable
+                                     starter prompt. Plan only: nothing is
+                                     applied, written or launched; no
+                                     agent/model/auth/quota probes; works
+                                     outside projects; noninteractive use
+                                     needs --answers FILE (docs/QUICK-ONBOARDING.md)
   unio policy [--json]          current mode/tier/lead/accounts, per-group
                                       limits and live native slot counts
                                       (details in coord/docs/WORK-MODES.md)
@@ -52100,6 +52941,12 @@ case "${1:-help}" in
   lead-cooldown) shift; cmd_lead_cooldown "$@";;
   lead-budget) shift; root=$(find_root) || die "not inside a Unio project"; policy "$root" lead-budget "$@";;
   account)  shift; cmd_account "$@";;
+  onboard)
+    shift
+    command -v python3 >/dev/null || die "onboard requires Python 3"
+    [ -f "$CONF_DIR/lib/onboarding.py" ] || die "onboarding helper missing; reinstall the same complete release"
+    export UNIO_CONF_DIR="$CONF_DIR"
+    exec python3 -I -S -B "$CONF_DIR/lib/onboarding.py" "$@";;
   policy)   shift; cmd_policy "$@";;
   agents)   shift; cmd_agents "$@";;
   routes)   shift; cmd_routes "$@";;
@@ -56098,6 +56945,1145 @@ re-running `unio init` appends one marked reference to an older project
 policy only when they reread their instructions.
 UNIO_LEAD_REVIEW_POLICY_MD
 # END EMBEDDED ROLE CARDS
+# BEGIN EMBEDDED ONBOARDING
+# Check every generated destination before replacing any onboarding file.
+for onboarding_dir in "$CONF_DIR/lib"; do
+  if [ -L "$onboarding_dir" ] || { [ -e "$onboarding_dir" ] && [ ! -d "$onboarding_dir" ]; }; then
+    echo "unio: refusing unsafe onboarding directory: $onboarding_dir" >&2
+    exit 1
+  fi
+done
+for onboarding_file in "$CONF_DIR/lib/onboarding.py"; do
+  if [ -L "$onboarding_file" ] || { [ -e "$onboarding_file" ] && { [ ! -f "$onboarding_file" ] || [ "$(stat -c '%h' -- "$onboarding_file")" != 1 ]; }; }; then
+    echo "unio: refusing unsafe onboarding file: $onboarding_file" >&2
+    exit 1
+  fi
+done
+mkdir -p "$CONF_DIR/lib"
+cat > "$CONF_DIR/lib/onboarding.py" <<'UNIO_ONBOARDING_PY'
+#!/usr/bin/env python3
+# Unio — Copyright (C) 2026 Daniel Mitev
+# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+"""Read-only quick-onboarding planner: the `unio onboard` helper.
+
+Implements the observed plan/copy corrections of docs/development/
+contracts/QUICK-ONBOARDING-V3.md over the QUICK-ONBOARDING-V2.md lead
+disposition and QUICK-ONBOARDING-V1.md question flow, guided by
+docs/QUICK-ONBOARDING.md. It asks four basic questions in owner
+order (tools/subscriptions, lead choice, goal, preferred pace), or
+accepts a bounded strict answers JSON file for noninteractive use, and
+prints a current-versus-proposed workflow plan with exact native
+commands and a copyable starter prompt.
+
+This helper is strictly read-only and observational:
+
+- it never writes, applies, grants, registers, launches or configures
+  anything (no settings, grants, tier, registration, auth or provider
+  calls; provider_calls is always 0);
+- it detects configured tools only through the existing agents.conf
+  metadata (agent names) and the existing project work-policy state; it
+  never probes a configured agent, model, binary, auth or quota. An
+  existing but unreadable project agents.conf is reported as an error
+  and never silently ignored in favor of global metadata;
+- an unreadable or malformed existing work-policy never becomes an
+  invented default setter sequence: the plan turns into a read-only
+  diagnostic with unresolved state and no setting-changing commands
+  until the owner reconciles it. An absent policy is different: it
+  means honest new-project defaults;
+- budgets come only from the real existing account mapping or explicit
+  declared shared groups, never from subscription/AI-lab counts;
+- unresolved lead, model, reviewer, project-policy and capacity facts
+  stay Unknown; no model, allowance or lab is invented;
+- goal text is opaque data: it is never interpolated into, evaluated as
+  or appended to a shell command;
+- the plan does not claim authorization, readiness or acceptance, and
+  applying it is a future explicit feature.
+
+Standard library only; Python 3.11+.
+"""
+import datetime
+import json
+import os
+import shlex
+import stat
+import sys
+
+SCHEMA_VERSION = 1
+ALLOWED_POLICY_KEYS = frozenset((
+    'schema_version', 'mode', 'tier', 'lead_agent', 'accounts', 'updated_at'
+))
+KIND = 'onboarding-plan'
+NOTE = ('plan only; nothing was applied, written or launched; provider '
+        'calls 0; this does not claim authorization, readiness or acceptance')
+
+MAX_ANSWERS_BYTES = 65536
+MAX_CONF_BYTES = 1048576
+MAX_POLICY_BYTES = 65536
+MAX_TOOLS = 16
+MAX_GROUPS = 16
+MAX_NAME = 64
+MAX_GOAL = 4096
+MAX_ATTEMPTS = 5
+
+# Public paces are Fast/Balanced/Thorough (owner direction, FAST-MODE-NAME
+# contract). Stored schema-1 machine modes stay yolo/medium/safe; this
+# mapping is local to this new helper and changes no existing helper.
+PACE_TO_MODE = {'fast': 'yolo', 'balanced': 'medium', 'thorough': 'safe'}
+MODE_TO_PACE = {'yolo': 'fast', 'medium': 'balanced', 'safe': 'thorough'}
+PACE_INPUTS = {'fast': 'fast', 'yolo': 'fast', 'balanced': 'balanced',
+               'medium': 'balanced', 'thorough': 'thorough', 'safe': 'thorough'}
+PACE_DESCRIPTIONS = {
+    'fast': ('Build quickly — Fast: test the essentials and accept more '
+             'follow-up fixes; good for prototypes/early experiments.'),
+    'balanced': ('Keep a balance — Balanced: steady progress, check '
+                 'important interactions and review meaningful changes.'),
+    'thorough': ('Check thoroughly — Thorough: smaller steps, broader '
+                 'tests and careful risk review; good for sensitive '
+                 'changes.'),
+}
+TIERS = ('low', 'medium', 'high')
+TIER_LIMITS = {'low': 1, 'medium': 2, 'high': 4}
+TIER_BLURB = {
+    'low': '1 independent workflow per shared provider/account budget, '
+           'including the lead',
+    'medium': '2 independent workflows per shared budget, including the lead',
+    'high': '4 independent workflows per shared budget, including the lead',
+}
+# Known free worker-only routes can never be proposed or chosen as lead.
+WORKER_ONLY_ROUTES = ('copilot', 'perplexity', 'pplx')
+# AUTO LOW/XHIGH effort control exists only on the managed Codex backend
+# and only when the actual codex route command is configured.
+AUTO_BACKEND_LEAD = 'codex'
+LEAD_PREFERENCE = ('codex', 'claude', 'antigravity', 'grok', 'opencode', 'vibe')
+
+ANSWER_KEYS = ('schema_version', 'tools', 'lead', 'goal', 'pace',
+               'shared_groups', 'tier', 'lead_plus_worker')
+
+
+def fail(message):
+    print('unio onboard: ' + message, file=sys.stderr)
+    sys.exit(2)
+
+
+def out(message):
+    print(message)
+
+
+def is_label(value):
+    """True when value is a safe bounded Unio label (agent/group name)."""
+    if not isinstance(value, str) or not value or value in ('.', '..'):
+        return False
+    if '..' in value or value.startswith('-') or len(value) > MAX_NAME:
+        return False
+    return not any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in '/\\'
+                   for c in value)
+
+
+def is_plain_text(value):
+    """True for bounded printable text (no control characters)."""
+    return (isinstance(value, str) and value
+            and not any(ord(c) < 32 or ord(c) == 127 for c in value))
+
+
+def is_worker_only(name):
+    lowered = name.lower()
+    return (name.lower().startswith(WORKER_ONLY_ROUTES)
+            or lowered.endswith('-free') or '-free-' in lowered
+            or lowered.startswith('free-') or lowered.startswith('zen-'))
+
+
+def find_project_root():
+    """Read-only walk-up for a coord/ + wt/ layout; no Git or write access."""
+    try:
+        node = os.path.realpath(os.getcwd())
+    except OSError:
+        return None
+    while True:
+        if os.path.isdir(os.path.join(node, 'coord')) and \
+                os.path.isdir(os.path.join(node, 'wt')):
+            return node
+        parent = os.path.dirname(node)
+        if parent == node:
+            return None
+        node = parent
+
+
+def read_bounded(path, limit, nofollow=False, require_single_link=False):
+    """Bounded read of a regular file; returns bytes or raises OSError."""
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if nofollow:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError('not a regular file: ' + path)
+        if require_single_link and st.st_nlink != 1:
+            raise OSError('hardlinked file refused: ' + path)
+        if st.st_size > limit:
+            raise OSError('file exceeds bound: ' + path)
+        chunks = []
+        total = 0
+        while True:
+            piece = os.read(fd, 8192)
+            if not piece:
+                break
+            total += len(piece)
+            if total > limit:
+                raise OSError('file exceeds bound: ' + path)
+            chunks.append(piece)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def conf_dir():
+    return os.environ.get('UNIO_CONF_DIR') or os.path.join(
+        os.path.expanduser('~'), '.config', 'unio')
+
+
+def read_agents_metadata(root):
+    """Existing agents.conf metadata only: ordered unique agent names.
+
+    Never reads a command's meaning, never executes anything and never
+    probes binaries, auth or quota. Project coord/agents.conf takes
+    precedence, matching the runtime's configuration selection. An
+    existing but unreadable project agents.conf is reported as an error;
+    it never silently falls back to global metadata as if the project
+    override were absent. A missing project file is different: the
+    global metadata is used.
+    """
+    candidates = []
+    if root:
+        candidates.append(os.path.join(root, 'coord', 'agents.conf'))
+    candidates.append(os.path.join(conf_dir(), 'agents.conf'))
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        try:
+            raw = read_bounded(path, MAX_CONF_BYTES)
+        except OSError as exc:
+            return {'names': [], 'source': path,
+                    'error': 'unreadable agents.conf: %s' % exc}
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            return {'names': [], 'source': path,
+                    'error': 'agents.conf is not valid UTF-8'}
+        names = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            name = line.split('=', 1)[0].strip()
+            if is_label(name) and name not in names:
+                names.append(name)
+        return {'names': names, 'source': path, 'error': None}
+    return {'names': [], 'source': None,
+            'error': 'no agents.conf found (no configured tool metadata)'}
+
+
+def _valid_updated_at(value):
+    if type(value) is not str:
+        return False
+    try:
+        val = value.replace('Z', '+00:00') if value.endswith('Z') else value
+        parsed = datetime.datetime.fromisoformat(val)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
+def read_current_policy(root):
+    """Read the existing project work-policy state read-only, honestly.
+
+    Missing state means project defaults; unreadable, malformed or unsafe
+    state is reported as an error aligned with the native read boundary
+    and never guessed or repaired here.
+    """
+    if not root:
+        return {'present': False, 'doc': None, 'error': None}
+    coord_dir = os.path.join(root, 'coord')
+    path = os.path.join(coord_dir, 'work-policy.json')
+    if os.path.islink(root) or os.path.islink(coord_dir) or os.path.islink(path):
+        return {'present': True, 'doc': None,
+                'error': 'unsafe work-policy.json path (symlink refused)'}
+    if not os.path.lexists(path):
+        return {'present': False, 'doc': None, 'error': None}
+    try:
+        raw = read_bounded(path, MAX_POLICY_BYTES, nofollow=True,
+                           require_single_link=True)
+        text = raw.decode('utf-8')
+        doc = json.loads(text, object_pairs_hook=_unique_object,
+                         parse_constant=_reject_constant)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return {'present': True, 'doc': None,
+                'error': 'unreadable work-policy.json: %s' % exc}
+    if not isinstance(doc, dict):
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json does not match schema 1'}
+    unknown = set(doc) - ALLOWED_POLICY_KEYS
+    if unknown:
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json has unknown keys: '
+                + ', '.join(sorted(unknown))}
+    if type(doc.get('schema_version')) is not int or \
+            doc.get('schema_version') != SCHEMA_VERSION:
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json does not match schema 1'}
+    for req in ('mode', 'tier', 'lead_agent', 'accounts'):
+        if req not in doc:
+            return {'present': True, 'doc': None,
+                    'error': 'work-policy.json is missing key: ' + req}
+    if type(doc['mode']) is not str or doc['mode'] not in MODE_TO_PACE or \
+            type(doc['tier']) is not str or doc['tier'] not in TIERS:
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json does not match schema 1'}
+    lead = doc['lead_agent']
+    accounts = doc['accounts']
+    if lead is not None and (type(lead) is not str or not is_label(lead)):
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json has an invalid lead_agent'}
+    if type(accounts) is not dict or not all(
+            type(k) is str and type(v) is str and is_label(k) and is_label(v)
+            for k, v in accounts.items()):
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json has invalid account mappings'}
+    if 'updated_at' in doc and not _valid_updated_at(doc['updated_at']):
+        return {'present': True, 'doc': None,
+                'error': 'work-policy.json has an invalid updated_at'}
+    return {'present': True, 'doc': {'mode': doc['mode'], 'tier': doc['tier'],
+                                     'lead_agent': lead,
+                                     'accounts': dict(accounts)},
+            'error': None}
+
+
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError('duplicate key: ' + str(key))
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(name):
+    raise ValueError('unsupported constant: ' + name)
+
+
+def load_answers(path):
+    """Strict bounded answers JSON: duplicates, types, bounds, control chars."""
+    try:
+        raw = read_bounded(path, MAX_ANSWERS_BYTES)
+    except OSError as exc:
+        fail('cannot read answers file: %s' % exc)
+    try:
+        text = raw.decode('utf-8')
+        doc = json.loads(text, object_pairs_hook=_unique_object,
+                        parse_constant=_reject_constant)
+    except UnicodeError:
+        fail('answers file is not valid UTF-8')
+    except ValueError as exc:
+        fail('invalid answers JSON: %s' % exc)
+    return doc
+
+
+def normalize_answers(doc):
+    """Validate and normalize answers into one canonical shape."""
+    if not isinstance(doc, dict):
+        fail('answers must be a JSON object')
+    unknown = sorted(set(doc) - set(ANSWER_KEYS))
+    if unknown:
+        fail('unknown answers keys: ' + ', '.join(unknown))
+    if doc.get('schema_version') != SCHEMA_VERSION or \
+            type(doc.get('schema_version')) is not int:
+        fail('answers schema_version must be 1')
+    norm = {'tools': None, 'lead': None, 'goal': None, 'pace': None,
+            'shared_groups': None, 'tier': None, 'lead_plus_worker': None}
+
+    tools = doc.get('tools')
+    if tools is not None:
+        if not isinstance(tools, list) or not tools or len(tools) > MAX_TOOLS:
+            fail('tools must be a nonempty list of at most %d names'
+                 % MAX_TOOLS)
+        seen = []
+        for name in tools:
+            if not is_label(name):
+                fail('invalid tool name: %r' % (name,))
+            if name in seen:
+                fail('duplicate tool name: ' + name)
+            seen.append(name)
+        norm['tools'] = seen
+
+    lead = doc.get('lead')
+    if lead is not None:
+        if lead == 'recommend':
+            norm['lead'] = 'recommend'
+        elif is_label(lead):
+            norm['lead'] = lead
+        else:
+            fail('invalid lead name: %r' % (lead,))
+
+    goal = doc.get('goal')
+    if goal is not None:
+        if not is_plain_text(goal) or len(goal) > MAX_GOAL:
+            fail('goal must be nonempty printable text of at most %d '
+                 'characters' % MAX_GOAL)
+        norm['goal'] = goal
+
+    pace = doc.get('pace')
+    if pace is not None:
+        if not isinstance(pace, str) or pace not in PACE_INPUTS:
+            fail('pace must be one of fast/balanced/thorough '
+                 '(legacy yolo/medium/safe accepted)')
+        norm['pace'] = PACE_INPUTS[pace]
+
+    groups = doc.get('shared_groups')
+    if groups is not None:
+        if not isinstance(groups, dict) or not groups or \
+                len(groups) > MAX_GROUPS:
+            fail('shared_groups must be a nonempty object of at most %d '
+                 'mappings' % MAX_GROUPS)
+        clean = {}
+        for agent, group in groups.items():
+            if not is_label(agent) or not is_label(group):
+                fail('invalid shared_groups mapping: %r -> %r'
+                     % (agent, group))
+            clean[agent] = group
+        norm['shared_groups'] = clean
+
+    tier = doc.get('tier')
+    if tier is not None:
+        if tier not in TIERS:
+            fail('tier must be one of low/medium/high')
+        norm['tier'] = tier
+
+    preference = doc.get('lead_plus_worker')
+    if preference is not None:
+        if type(preference) is not bool:
+            fail('lead_plus_worker must be true or false')
+        norm['lead_plus_worker'] = preference
+    return norm
+
+
+def recommend_lead(tools):
+    """Deterministic lead recommendation after the goal is known."""
+    eligible = [name for name in tools if not is_worker_only(name)]
+    for candidate in LEAD_PREFERENCE:
+        if candidate in eligible:
+            return candidate
+    return sorted(eligible)[0] if eligible else None
+
+
+def build_plan(answers, context):
+    """One validated plan builder shared by interactive and answers paths."""
+    detected = context['agents']['names']
+    current = context['current']
+    inside = context['root'] is not None
+    current_doc = current['doc'] if current['present'] and current['doc'] \
+        else None
+    # An unreadable/malformed existing policy never becomes an invented
+    # default setter sequence: the plan stays a read-only diagnostic.
+    policy_error = bool(current['present'] and current['error'])
+
+    tools = answers['tools']
+    if tools is None:
+        tools = list(detected) if detected else []
+    tools_configured = [name for name in tools if name in detected]
+    tools_unconfigured = [name for name in tools if name not in detected]
+
+    # Preserve existing choices when unspecified; new projects default to
+    # Balanced/conservative one workflow per budget including the lead.
+    # An unresolved current policy proposes nothing it cannot honestly
+    # read; explicit owner answers still count as owner intent.
+    if answers['pace'] is not None:
+        pace = answers['pace']
+        pace_source = 'answers'
+    elif policy_error:
+        pace = None
+        pace_source = 'unresolved'
+    elif current_doc is not None:
+        pace = MODE_TO_PACE[current_doc['mode']]
+        pace_source = 'existing'
+    else:
+        pace = 'balanced'
+        pace_source = 'default'
+    stored_mode = PACE_TO_MODE[pace] if pace is not None else None
+
+    if answers['tier'] is not None:
+        tier = answers['tier']
+        tier_source = 'answers'
+    elif policy_error:
+        tier = None
+        tier_source = 'unresolved'
+    elif current_doc is not None:
+        tier = current_doc['tier']
+        tier_source = 'existing'
+    else:
+        tier = 'low'
+        tier_source = 'default'
+
+    # Lead: explicit choice, preserved existing choice, or a deterministic
+    # recommendation deferred until the goal is known. Free worker-only
+    # routes can never be lead. An explicit lead must be one of the
+    # selected tools (configured or explicitly declared for the future —
+    # naming a future tool needs no network or auth); an existing lead
+    # outside a newly selected tool list is surfaced honestly as an
+    # unresolved conflict, never silently kept in an impossible plan.
+    lead = None
+    lead_source = 'Unknown'
+    lead_conflict = None
+    if answers['lead'] is not None and answers['lead'] != 'recommend':
+        if is_worker_only(answers['lead']):
+            fail('free worker-only route cannot be lead: ' + answers['lead'])
+        if answers['lead'] not in tools:
+            fail('explicit lead must be one of the selected tools: '
+                 + (', '.join(tools) if tools else '(none selected)')
+                 + '; add it to the tools answer or choose another lead')
+        lead = answers['lead']
+        lead_source = 'answers'
+    elif answers['lead'] == 'recommend':
+        lead = recommend_lead(tools)
+        lead_source = 'recommended' if lead is not None else 'Unknown'
+    elif current_doc is not None and current_doc['lead_agent']:
+        if is_worker_only(current_doc['lead_agent']):
+            lead = None
+            lead_source = 'Unknown'
+        elif tools and current_doc['lead_agent'] not in tools:
+            lead = None
+            lead_source = 'Unknown'
+            lead_conflict = (
+                'existing lead ' + current_doc['lead_agent']
+                + ' is not among the selected tools ('
+                + ', '.join(tools) + '); add it to the tools answer or '
+                'choose a lead from them')
+        else:
+            lead = current_doc['lead_agent']
+            lead_source = 'existing'
+    else:
+        lead = recommend_lead(tools)
+        lead_source = 'recommended' if lead is not None else 'Unknown'
+
+    # Budgets: real existing account mapping plus explicit declared shared
+    # groups only. Never derived from subscription or AI-lab counts.
+    # An already registered lead cannot be remapped without first clearing
+    # its reservation; preserve the reservation and surface the conflict.
+    accounts = dict(current_doc['accounts']) if current_doc else {}
+    registered_lead = current_doc['lead_agent'] if current_doc else None
+    groups = {}
+    account_conflicts = []
+    for name in tools:
+        if answers['shared_groups'] and name in answers['shared_groups']:
+            proposed_group = answers['shared_groups'][name]
+            if registered_lead == name and \
+                    accounts.get(name, name) != proposed_group:
+                groups[name] = accounts.get(name)
+                account_conflicts.append(
+                    (name, accounts.get(name), proposed_group))
+            else:
+                groups[name] = proposed_group
+        elif name in accounts:
+            groups[name] = accounts[name]
+        else:
+            groups[name] = None
+    known = sorted({g for g in groups.values() if g is not None})
+    unknown_group = [name for name, g in sorted(groups.items())
+                     if g is None]
+    if not tools:
+        single_budget = None
+    else:
+        single_budget = (len(known) <= 1 and len(tools) == 1) or \
+            (len(known) == 1 and not unknown_group)
+    workflows = TIER_LIMITS[tier] if tier is not None else None
+    if single_budget is None or workflows is None:
+        sequential = None
+    else:
+        sequential = single_budget and workflows == 1
+
+    # Managed-Codex eligibility is separate from capability: an
+    # agents.conf line named codex proves neither an installed managed
+    # command nor advertised model efforts, protocol compatibility or
+    # ownership. No configured agent is ever run to discover this.
+    auto_eligible = lead == AUTO_BACKEND_LEAD
+    auto_configured = AUTO_BACKEND_LEAD in detected
+    if auto_eligible:
+        auto_note = ('AUTO LOW/XHIGH: eligible only on the managed Codex '
+                     'backend; '
+                     + ('a codex route command is present in agents '
+                        'metadata, which proves neither an installed '
+                        'managed command nor advertised model efforts, '
+                        'protocol compatibility or ownership'
+                        if auto_configured else
+                        'no codex route command is present in agents '
+                        'metadata')
+                     + '; capability stays Unknown and no configured '
+                     'agent is run to discover it. AUTO uses explicit '
+                     'work kinds plus manually recorded terminal '
+                     'wakeups; there is no automatic planning detector, '
+                     'hands-free scheduler or unmanaged TUI adoption, '
+                     'and a pasted prompt never launches a nested '
+                     'managed lead')
+    elif lead is None:
+        auto_note = ('AUTO LOW/XHIGH: unresolved lead; managed-Codex '
+                     'eligibility and capability stay Unknown')
+    else:
+        auto_note = ('AUTO LOW/XHIGH: unsupported fixed backend for this '
+                     'lead — distinct from unverified Codex capability; '
+                     'effective effort stays fixed/Unknown')
+
+    # Commands use the canonical public paces of this baseline; the
+    # stored schema-1 values stay compatibility data, not the proposed
+    # command. Account mappings must precede lead registration because
+    # `unio account` refuses to remap an already registered lead. An
+    # already registered lead with a conflicting proposed mapping keeps
+    # its reservation and emits no failing or unregister command. A
+    # diagnostic plan proposes no setting-changing commands at all until
+    # the existing policy is reconciled.
+    commands = []
+    if not policy_error:
+        if not inside and tools:
+            commands.append(['unio', 'init'] + list(tools))
+        if pace is not None and (current_doc is None
+                                 or current_doc['mode'] != stored_mode):
+            commands.append(['unio', 'mode', pace])
+        if tier is not None and (current_doc is None
+                                 or current_doc['tier'] != tier):
+            commands.append(['unio', 'tier', tier])
+        if answers['shared_groups']:
+            for agent in sorted(answers['shared_groups']):
+                proposed_group = answers['shared_groups'][agent]
+                if registered_lead == agent and \
+                        accounts.get(agent, agent) != proposed_group:
+                    continue
+                if current_doc is None or \
+                        current_doc['accounts'].get(agent) != proposed_group:
+                    commands.append(['unio', 'account', agent,
+                                     proposed_group])
+        if lead is not None and (current_doc is None
+                                 or current_doc['lead_agent'] != lead):
+            commands.append(['unio', 'lead', lead])
+
+    unknowns = [
+        'capacity/allowance per route: Unknown (no quota probe)',
+        'authentication/login state per route: Unknown (no auth probe)',
+        'effective model/effort per route: Unknown (not verified by CLI '
+        'version or helper presence)',
+        'reviewer availability: Unknown',
+        'project review policy: not machine-resolved; stricter '
+        'requirements may apply',
+    ]
+    if not tools:
+        unknowns.insert(0, 'budget and sequential handoff: Unknown '
+                        '(no configured or declared routes)')
+        unknowns.insert(0, 'tools/routes: Unknown (none declared or '
+                        'configured)')
+    if lead is None:
+        unknowns.insert(0, 'lead: Unknown (no eligible non-worker-only '
+                        'route)')
+    if lead_conflict:
+        unknowns.insert(0, 'lead: ' + lead_conflict)
+    for agent, cur_group, prop_group in account_conflicts:
+        cur_desc = cur_group if cur_group is not None else (
+            'unmapped (implicit ' + agent + ')')
+        unknowns.insert(0, 'account mapping conflict for registered lead '
+                        + agent + ': proposed group ' + prop_group
+                        + ' differs from current ' + cur_desc
+                        + '; reservation preserved (no automatic unregister '
+                        'or failing account command emitted)')
+    if policy_error:
+        unknowns.insert(0, 'current work-policy: unresolved (unreadable '
+                            'or malformed) — no setting-changing commands '
+                            'are proposed until it is reconciled')
+    if lead is not None and not tools:
+        unknowns.append('lead ' + lead + ' is not among declared or '
+                        'configured routes (none selected)')
+    for name in unknown_group:
+        unknowns.append(
+            'budget group for ' + name + ': Unknown — declare shared_groups '
+            'or map it with unio account')
+    if tools_unconfigured:
+        unknowns.append('not present in agents metadata (no agents.conf '
+                        'line): ' + ', '.join(tools_unconfigured))
+
+    notes = [
+        'review plan follows the applicable owner/project policy, not the '
+        'pace; proposed coverage is one independent external reviewer plus '
+        'the lead',
+        'reasoning effort, work pace, coordination slots and independent AI '
+        'labs are separate; a shared budget does not establish a single '
+        'AI lab',
+        'mode command uses the canonical public pace (fast/balanced/'
+        'thorough) of this baseline; '
+        + ('the stored schema-1 value ' + stored_mode
+           + ' is retained as compatibility data for older engines'
+           if stored_mode is not None else
+           'stored schema-1 values (yolo/medium/safe) remain accepted '
+           'input aliases and compatibility data for older engines'),
+    ]
+    if policy_error:
+        notes.insert(0, 'diagnostic plan: the existing work-policy is '
+                       'unreadable/malformed, so the current state stays '
+                       'unresolved and no settings commands are proposed; '
+                       'reconcile coord/work-policy.json first')
+    if not inside and tools:
+        notes.append(
+            'unio init precondition: run inside a committed git repo clone '
+            '(at least one commit / valid HEAD)')
+    if account_conflicts:
+        notes.append(
+            'registered lead reservation preserved: remapping an already '
+            'registered lead requires an explicit owner decision and clear '
+            'first, so no failing account command or destructive unregister '
+            'was proposed')
+    if sequential:
+        notes.append(
+            'one shared subscription: default is sequential handoff — '
+            'explicitly close/retire the lead session and release its '
+            'reservation before a worker run, then re-register for later '
+            'lead work; never keep an open but unregistered lead and '
+            'never kill its CLI')
+    if answers['lead_plus_worker'] and single_budget:
+        notes.append(
+            'lead-plus-one-worker is recorded only as an owner preference '
+            'for a future per-task native one-use 15-minute consent and '
+            'narrow temporary tier at dispatch; it is never precreated or '
+            'persisted by this plan')
+
+    plan = {
+        'schema_version': SCHEMA_VERSION,
+        'kind': KIND,
+        'diagnostic': policy_error,
+        'plan_only': True,
+        'applied': False,
+        'writes': 0,
+        'provider_calls': 0,
+        'note': NOTE,
+        'project': {'root': context['root'], 'inside_project': inside},
+        'detected': {'agents': detected,
+                     'source': context['agents']['source'],
+                     'error': context['agents']['error']},
+        'current': {
+            'present': current['present'],
+            'mode': current_doc['mode'] if current_doc else None,
+            'public_pace': MODE_TO_PACE[current_doc['mode']]
+            if current_doc else None,
+            'tier': current_doc['tier'] if current_doc else None,
+            'lead': current_doc['lead_agent'] if current_doc else None,
+            'accounts': current_doc['accounts'] if current_doc else None,
+            'error': current['error'],
+        },
+        'answers': dict(answers),
+        'proposed': {
+            'pace': pace,
+            'pace_source': pace_source,
+            'stored_mode': stored_mode,
+            'tier': tier,
+            'tier_source': tier_source,
+            'workflows_per_budget': workflows,
+            'lead': lead,
+            'lead_source': lead_source,
+            'budget_groups': groups,
+            'single_budget': single_budget,
+            'sequential_handoff': sequential,
+            'auto_effort': {'route': AUTO_BACKEND_LEAD,
+                            'eligible': auto_eligible,
+                            'route_command_in_metadata': auto_configured,
+                            'capability': 'Unknown',
+                            'note': auto_note},
+            'review': {'external_reviewers_proposed': 1, 'plus_lead': True,
+                       'policy': 'applicable owner/project policy '
+                                 '(not machine-resolved)',
+                       'stricter_may_apply': True},
+            'lead_plus_worker_preference':
+                bool(answers['lead_plus_worker'] and single_budget),
+        },
+        'commands': [{'argv': argv, 'shell': shlex.join(argv)}
+                     for argv in commands],
+        'starter_prompt': starter_prompt(plan_tools=tools, groups=groups,
+                                         pace=pace, tier=tier, lead=lead,
+                                         auto_note=auto_note,
+                                         sequential=sequential,
+                                         preference=bool(
+                                             answers['lead_plus_worker']
+                                             and single_budget),
+                                         goal=answers['goal'],
+                                         unknowns=unknowns,
+                                         known_count=len(known),
+                                         diagnostic=policy_error),
+        'unknowns': unknowns,
+        'notes': notes,
+    }
+    return plan
+
+
+def starter_prompt(plan_tools, groups, pace, tier, lead, auto_note,
+                   sequential, preference, goal, unknowns, known_count,
+                   diagnostic):
+    lines = [
+        'You are the proposed lead for this Unio project; this plan is '
+        'not applied yet. Inspect the current instructions and settings '
+        'first and do only authorized setup; do not start nested '
+        'sessions and do not assume this plan was accepted. Plan and '
+        'delegate; do not run paid fallback and do not bypass STOP.',
+        '',
+        'Goal (owner text, verbatim):',
+        goal if goal is not None else 'Unknown — ask the owner.',
+        '',
+    ]
+    if pace is not None:
+        lines.append('Pace: ' + PACE_DESCRIPTIONS[pace])
+        lines.append('Mode: ' + pace + ' (stored schema-1 value '
+                     + PACE_TO_MODE[pace] + ').')
+    else:
+        lines.append('Pace: Unknown — the existing work-policy is '
+                     'unreadable; reconcile coord/work-policy.json '
+                     'before any settings change.')
+    if tier is not None:
+        lines.append('Coordination tier: ' + tier + ' — '
+                     + TIER_BLURB[tier] + '.')
+    else:
+        lines.append('Coordination tier: Unknown — reconcile the '
+                     'existing work-policy first.')
+    lines.append('Routes: ' + (', '.join(
+        name + ' (budget group ' + (groups[name] or 'Unknown') + ')'
+        for name in plan_tools) if plan_tools
+        else 'Unknown — none declared or configured'))
+    lines.append('Lead: ' + (lead or 'Unknown') + '. Workers: ' + (
+        ', '.join(name for name in plan_tools if name != lead)
+        if plan_tools else 'Unknown'))
+    lines.append(auto_note + '.')
+    lines.append(
+        'Review: one independent external reviewer plus the lead, '
+        'following the applicable owner/project policy; stricter '
+        'requirements may apply.')
+    if known_count >= 2:
+        lines.append(
+            'Independent-lab review: the routes span multiple declared '
+            'budget groups, which does not establish independent AI labs '
+            'by itself; independent AI lab and reviewer availability stay '
+            'Unknown, and a missing independent lab is disclosed, not '
+            'assumed.')
+    elif known_count == 1:
+        lines.append(
+            'Independent-lab review: all mapped routes share one budget '
+            'group, which does not establish a single AI lab; independent '
+            'AI lab and reviewer availability stay Unknown, and a missing '
+            'independent lab is disclosed honestly.')
+    else:
+        lines.append(
+            'Independent-lab review: Unknown — budget groups and '
+            'independent AI lab availability are not established; a '
+            'missing independent lab is disclosed, not assumed.')
+    if sequential:
+        lines.append(
+            'Sequential handoff on one shared subscription: explicitly '
+            'close/retire the lead session and release its reservation '
+            'before any worker run, then re-register for later lead work. '
+            'Never keep an open but unregistered lead and never kill its '
+            'CLI.')
+    if preference:
+        lines.append(
+            'Owner preference only: lead plus one shared-budget worker '
+            'would need a future per-task native one-use 15-minute consent '
+            'and a narrow temporary tier at dispatch; it is not precreated '
+            'here.')
+    lines.append('Unknowns: ' + '; '.join(unknowns))
+    lines.append('')
+    lines.append(
+        'First slice: follow the project\'s lead/worker policy. When '
+        'inline work is allowed, start with a local first trial — one '
+        'small end-to-end change plus the meaningful checks you know. '
+        'When delegation is required, hand off a bounded slice with '
+        'explicit checks, an explicit handoff (what changed, which '
+        'checks ran, what remains) and a progress estimate. Keep every '
+        'handoff explicit.')
+    return '\n'.join(lines)
+
+
+def render_json(plan):
+    return json.dumps(plan, ensure_ascii=True, sort_keys=True, indent=2)
+
+
+def render_text(plan):
+    proposed = plan['proposed']
+    current = plan['current']
+    lines = ['== unio onboard: read-only plan (not applied) ==',
+             'kind     : ' + plan['kind'],
+             'note     : ' + plan['note'],
+             'project  : ' + (plan['project']['root']
+                             if plan['project']['inside_project']
+                             else 'not inside a Unio project')]
+    if plan['detected']['source']:
+        lines.append('agents   : ' + (
+            ', '.join(plan['detected']['agents']) or '(none)')
+            + ' (source: ' + plan['detected']['source'] + ')')
+    else:
+        lines.append('agents   : (none — ' + plan['detected']['error'] + ')')
+    if plan['project']['inside_project'] and current['present'] \
+            and current['mode']:
+        lines.append(
+            'current  : mode %s (%s), tier %s, lead %s, accounts %s'
+            % (current['mode'], current['public_pace'], current['tier'],
+               current['lead'] or 'none',
+               json.dumps(current['accounts'], sort_keys=True)))
+    elif plan['project']['inside_project'] and not current['present']:
+        lines.append('current  : no coord/work-policy.json yet (missing '
+                     'policy uses defaults: mode medium/balanced, tier low, '
+                     'lead none, accounts {})')
+    elif plan['project']['inside_project']:
+        lines.append('current  : unreadable — ' + (current['error']
+                                                  or 'unknown state'))
+        if plan['diagnostic']:
+            lines.append('state    : unresolved — read-only diagnostic '
+                         'plan; no setting-changing commands until the '
+                         'existing work-policy is reconciled')
+    else:
+        lines.append('current  : not a Unio project (new-project defaults '
+                     'proposed)')
+    answers = plan['answers']
+    goal = answers['goal']
+    lines.append('answers  : tools=[%s] lead=%s goal=%s pace=%s tier=%s '
+                 'shared_groups=%s lead_plus_worker=%s'
+                 % (', '.join(answers['tools'] or []),
+                    answers['lead'] or 'unspecified',
+                    (goal[:60] + '...') if goal and len(goal) > 60
+                    else (goal or 'unspecified'),
+                    answers['pace'] or 'unspecified',
+                    answers['tier'] or 'unspecified',
+                    json.dumps(answers['shared_groups'] or {},
+                               sort_keys=True),
+                    'unspecified' if answers['lead_plus_worker'] is None
+                    else str(answers['lead_plus_worker']).lower()))
+    lines.append('proposed : pace %s (stored mode %s), tier %s — %s'
+                 % (proposed['pace'].capitalize() if proposed['pace']
+                    else 'Unknown',
+                    proposed['stored_mode'] or 'Unknown',
+                    proposed['tier'] or 'Unknown',
+                    TIER_BLURB[proposed['tier']] if proposed['tier']
+                    else 'one workflow per shared budget not proposed '
+                    'until the existing work-policy is reconciled'))
+    lines.append('           lead: %s (%s)'
+                 % (proposed['lead'] or 'Unknown', proposed['lead_source']))
+    lines.append('           groups: ' + (', '.join(
+        '%s=%s' % (name, group or 'Unknown')
+        for name, group in sorted(proposed['budget_groups'].items()))
+        or 'Unknown'))
+    lines.append('           shared single budget: %s; sequential handoff: %s'
+                 % ('Unknown' if proposed['single_budget'] is None
+                    else ('yes' if proposed['single_budget'] else 'no/Unknown'),
+                    'Unknown' if proposed['sequential_handoff'] is None
+                    else ('yes' if proposed['sequential_handoff'] else 'no')))
+    lines.append('review   : one independent external reviewer plus the '
+                 'lead, per applicable owner/project policy (not '
+                 'machine-resolved; stricter may apply)')
+    lines.append('auto     : ' + proposed['auto_effort']['note'])
+    lines.append('commands : plan only, NOT run:')
+    if plan['commands']:
+        for item in plan['commands']:
+            lines.append('  $ ' + item['shell'])
+    elif plan['diagnostic']:
+        lines.append('  (none — diagnostic plan; no settings commands '
+                     'until the existing work-policy is reconciled)')
+    else:
+        lines.append('  (none — existing choices already match the '
+                     'proposal)')
+    lines.append('starter prompt (copyable):')
+    lines.append('-----BEGIN STARTER PROMPT-----')
+    lines.extend('  ' + line if line else '' for line
+                 in plan['starter_prompt'].splitlines())
+    lines.append('-----END STARTER PROMPT-----')
+    lines.append('unknowns :')
+    lines.extend('  - ' + item for item in plan['unknowns'])
+    lines.extend('note     : ' + item for item in plan['notes'])
+    return '\n'.join(lines)
+
+
+def ask(prompt):
+    try:
+        return input(prompt)
+    except EOFError:
+        fail('input ended; no plan was produced (nothing was written)')
+
+
+def ask_valid(prompt, validate, error):
+    for _ in range(MAX_ATTEMPTS):
+        value = ask(prompt).strip()
+        if validate(value):
+            return value
+        out('unio onboard: ' + error)
+    fail('too many invalid answers; no plan was produced')
+
+
+def interactive_answers(context):
+    """Four basic questions in owner order; conditional follow-ups only
+    where needed; advanced settings optional."""
+    detected = context['agents']['names']
+    out('unio onboard: read-only plan; nothing will be applied, written '
+        'or launched.')
+    shown = ', '.join(detected) if detected else '(no configured agents found)'
+    default = ' (Enter = all detected)' if detected else ''
+    raw = ask_valid(
+        '1. Which AI subscriptions or tools will you use? detected: %s%s\n'
+        '   names, separated by spaces or commas: ' % (shown, default),
+        lambda v: True, 'unexpected input')
+    if not raw and detected:
+        tools = list(detected)
+    else:
+        tools = []
+        for name in raw.replace(',', ' ').split():
+            if name not in tools:
+                tools.append(name)
+        for name in tools:
+            if not is_label(name):
+                fail('invalid tool name: %r' % (name,))
+
+    lead = None
+    for _ in range(MAX_ATTEMPTS):
+        value = ask(
+            '2. Which AI should lead? (a name, or "recommend" to decide '
+            'after the goal)\n   lead: ').strip()
+        if value == 'recommend':
+            lead = value
+            break
+        if is_worker_only(value):
+            out('unio onboard: free worker-only routes cannot lead')
+        elif not is_label(value):
+            out('unio onboard: lead must be a name or "recommend"')
+        elif value not in tools:
+            out('unio onboard: lead must be one of the selected tools: '
+                + (', '.join(tools) if tools else '(none selected)'))
+        else:
+            lead = value
+            break
+    if lead is None:
+        fail('too many invalid answers; no plan was produced')
+
+    goal = ask_valid(
+        '3. What do you want to build or improve?\n   goal: ',
+        lambda v: bool(v) and len(v) <= MAX_GOAL
+        and is_plain_text(v),
+        'goal must be nonempty printable text of at most %d characters'
+        % MAX_GOAL)
+
+    out('4. How would you prefer to work?')
+    out('   1. ' + PACE_DESCRIPTIONS['fast'])
+    out('   2. ' + PACE_DESCRIPTIONS['balanced'])
+    out('   3. ' + PACE_DESCRIPTIONS['thorough'])
+    raw = ask_valid('   choice [1-3] (Enter = 2): ',
+                    lambda v: v in ('', '1', '2', '3'),
+                    'choose 1, 2 or 3')
+    pace = {'1': 'fast', '2': 'balanced', '3': 'thorough'}[raw or '2']
+
+    shared_groups = {}
+    if len(tools) > 1:
+        mapped = context['current']['doc']['accounts'] \
+            if context['current']['present'] and context['current']['doc'] \
+            else {}
+        unmapped = [name for name in tools if name not in mapped]
+        if unmapped:
+            raw = ask_valid(
+                'Do these routes share one subscription/login? '
+                '(yes/no/unknown)\n   shared: ',
+                lambda v: v in ('yes', 'no', 'unknown'),
+                'answer yes, no or unknown')
+            if raw == 'yes':
+                label = ask_valid(
+                    'Shared budget group label for them (shown with unio '
+                    'account):\n   label: ',
+                    is_label, 'invalid group label')
+                for name in unmapped:
+                    shared_groups[name] = label
+            elif raw == 'no':
+                for name in unmapped:
+                    shared_groups[name] = name + '-own'
+
+    tier = None
+    preference = None
+    raw = ask_valid(
+        'Adjust advanced settings now? (tier, lead+worker preference) '
+        '[y/N]: ', lambda v: v in ('', 'y', 'n', 'yes', 'no'),
+        'answer y or n')
+    if raw in ('y', 'yes'):
+        raw = ask_valid('   tier [low/medium/high] (Enter = low): ',
+                        lambda v: v in ('', 'low', 'medium', 'high'),
+                        'tier must be low, medium or high')
+        tier = raw or 'low'
+        raw = ask_valid('   prefer lead plus one shared-budget worker? '
+                        '(future per-task native consent only) [y/N]: ',
+                        lambda v: v in ('', 'y', 'n', 'yes', 'no'),
+                        'answer y or n')
+        preference = raw in ('y', 'yes')
+
+    return {'tools': tools, 'lead': lead, 'goal': goal, 'pace': pace,
+            'shared_groups': shared_groups or None, 'tier': tier,
+            'lead_plus_worker': preference}
+
+
+def usage():
+    return ('usage: unio onboard [--answers FILE] [--json]\n'
+            'Read-only quick-onboarding plan: four basic questions '
+            '(tools/subscriptions, lead choice, goal, preferred pace),\n'
+            'a current-versus-proposed workflow, exact native commands '
+            'and a copyable starter prompt.\n'
+            'Plan only: nothing is applied, written or launched; no '
+            'agent/model/auth/quota probes. Works outside projects.\n'
+            'Noninteractive use requires --answers FILE (bounded strict '
+            'JSON, schema 1); it never waits for input.\n'
+            'See docs/QUICK-ONBOARDING.md.')
+
+
+def main():
+    args = sys.argv[1:]
+    as_json = False
+    answers_path = None
+    pending_answers = False
+    for arg in args:
+        if pending_answers:
+            if answers_path is not None:
+                fail('duplicate --answers')
+            answers_path = arg
+            pending_answers = False
+        elif arg == '--answers':
+            if answers_path is not None:
+                fail('duplicate --answers')
+            pending_answers = True
+        elif arg == '--json':
+            if as_json:
+                fail('duplicate --json')
+            as_json = True
+        elif arg in ('--help', '-h'):
+            out(usage())
+            return
+        else:
+            fail('unsupported argument: %s\n%s' % (arg, usage()))
+    if pending_answers:
+        fail('--answers requires a file path')
+
+    root = find_project_root()
+    context = {'root': root,
+               'agents': read_agents_metadata(root),
+               'current': read_current_policy(root)}
+
+    if answers_path is not None:
+        answers = normalize_answers(load_answers(answers_path))
+    elif sys.stdin.isatty():
+        answers = normalize_answers(
+            dict(interactive_answers(context), schema_version=SCHEMA_VERSION))
+    else:
+        fail('noninteractive use requires --answers FILE (or --help); '
+             'not waiting for input')
+
+    plan = build_plan(answers, context)
+    if as_json:
+        out(render_json(plan))
+    else:
+        out(render_text(plan))
+
+
+if __name__ == '__main__':
+    main()
+UNIO_ONBOARDING_PY
+# END EMBEDDED ONBOARDING
 if [ -L "$TPL_DIR/MASTER.md" ] || { [ -e "$TPL_DIR/MASTER.md" ] && { [ ! -f "$TPL_DIR/MASTER.md" ] || [ "$(stat -c '%h' -- "$TPL_DIR/MASTER.md")" != 1 ]; }; }; then
   echo "unio: refusing unsafe master template file: $TPL_DIR/MASTER.md" >&2
   exit 1
@@ -58202,7 +60188,7 @@ cat > "$COMP_DIR/unio" <<'COMPLETION_EOF'
 _unio() {
   local cur cmd root d cmds
   cur="${COMP_WORDS[COMP_CWORD]}"
-  cmds="new init run verify result handoff save wip diff sync review reviews review-packet reviews-bind review-set race sabotage score doctor update tail kill report status mode tier lead account policy agents integrations watch browser dashboard fleet plan cache experience dispatch schedule capacity readiness off on smoke selftest stop resume allow-retry version license help"
+  cmds="new init run verify result handoff save wip diff sync review reviews review-packet reviews-bind review-set race sabotage score doctor update tail kill report status mode tier lead account onboard policy agents integrations watch browser dashboard fleet plan cache experience dispatch schedule capacity readiness off on smoke selftest stop resume allow-retry version license help"
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ); return
   fi
@@ -58331,16 +60317,18 @@ _unio() {
       esac;;
     lead-session)
       case "$COMP_CWORD:${COMP_WORDS[2]}" in
-        2:*) COMPREPLY=( $(compgen -W "start run recover status effort worker stop output" -- "$cur") );;
+        2:*) COMPREPLY=( $(compgen -W "start run recover status effort worker stop retire output" -- "$cur") );;
         3:start) COMPREPLY=( $(compgen -W "--goal --model --route --budget-label --workspace --ceiling --effort --transport --codex-binary --max-requests --max-mappings --json" -- "$cur") );;
         3:run) COMPREPLY=( $(compgen -W "--file --request-id --kind --reason --turn-wait --interrupt-drain --session --json" -- "$cur") );;
         3:recover) COMPREPLY=( $(compgen -W "--interrupt --drain --session --json" -- "$cur") );;
         3:status|3:stop) COMPREPLY=( $(compgen -W "--session --json" -- "$cur") );;
+        3:retire) COMPREPLY=( $(compgen -W "--session --reason --json" -- "$cur") );;
         3:output) COMPREPLY=( $(compgen -W "--after --limit --session --json" -- "$cur") );;
         3:effort) COMPREPLY=( $(compgen -W "show auto manual request" -- "$cur") );;
         3:worker) COMPREPLY=( $(compgen -W "register wait terminal" -- "$cur") );;
         4:manual|4:request) COMPREPLY=( $(compgen -W "low xhigh" -- "$cur") );;
       esac;;
+    onboard) COMPREPLY=( $(compgen -W "--answers --json --help" -- "$cur") );;
     policy) COMPREPLY=( $(compgen -W "--json" -- "$cur") );;
     save)
       local saves=""

@@ -52,6 +52,9 @@ through WSL, with a local browser dashboard for tasks, worker output and files.
 Install [the latest stable release](https://github.com/danielmevit/unio/releases/latest).
 Starting a different project? Copy a [beginner starter prompt](docs/ai/NEW-USER-STARTERS.md)
 for one subscription or several.
+For guided setup, run `unio onboard` from your repository. Four short questions
+give you a setup plan and a prompt you can paste into your lead AI.
+[Quick onboarding guide](docs/QUICK-ONBOARDING.md)
 See [the changelog](CHANGELOG.md) for release history.
 
 ### Tools for everyday work
@@ -122,7 +125,7 @@ unverified.
 
 ## A look around
 
-The [website](https://danielmevit.github.io/unio/) runs the real dashboard on
+The [website](https://unio.damt.xyz/) runs the real dashboard on
 a demo project that you can drag, zoom and click.
 
 **What needs you.** Every task with its run, checks and review, its state and
@@ -628,6 +631,14 @@ Continuing development of Unio itself with another AI? Paste the prompt from
 and [findings index](docs/RESEARCH-FINDINGS.md) hold the details.
 
 ![](docs/brand/patterns/line.svg)
+
+## Development & AI disclosure
+
+Unio is designed, directed and maintained by [damt.xyz](https://damt.xyz) with extensive use of generative AI tools, from start to finish: most of the code and tests, the documentation, packaging and build automation, the website, other marketing materials, and ongoing maintenance.
+
+Unlike damt.xyz's other apps, Unio is itself an AI tool: when you run it, it coordinates the AI coding agents you choose, and they work with your code through their providers. See the [privacy page](https://unio.damt.xyz/privacy/) for what that means for your data.
+
+Throughout, a real person steers the work and decides what is released.
 
 ## License
 

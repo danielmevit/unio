@@ -934,6 +934,17 @@
       ]
     },
     {
+      "id": "test-unio-lead-session-retirement",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-lead-session-retirement.py"
+      ],
+      "lanes": [
+        "managed-lead"
+      ]
+    },
+    {
       "id": "test-unio-lead-session-codex",
       "argv": [
         "python3",
@@ -1329,6 +1340,40 @@
       ],
       "lanes": [
         "safety-core"
+      ]
+    },
+    {
+      "id": "test-unio-worker-ref-validation",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-worker-ref-validation.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
+    },
+    {
+      "id": "embed-onboarding-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-onboarding.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
+    },
+    {
+      "id": "test-unio-onboarding",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-onboarding.py"
+      ],
+      "lanes": [
+        "install-smoke"
       ]
     },
     {

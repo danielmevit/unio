@@ -75,6 +75,7 @@ unio lead-session status [--json]
 unio lead-session effort show|auto|manual low|xhigh|request low|xhigh [--reason R]
 unio lead-session worker register ID|wait|terminal ID [--json]
 unio lead-session stop [--json]
+unio lead-session retire --session ID --reason TEXT [--json]
 unio lead-session output [--after N] [--limit N] [--json]
 # existing-session attach (experimental). NOTE the nesting: the command
 # is `lead-session attach`; its `attach` subcommand performs the INITIAL
@@ -212,7 +213,11 @@ thread:
 1. It passes normal admission (project STOP refuses), then opens one owned
    process, resumes the exact thread and reads the provider's own turn
    status.
-2. A terminal provider status is recorded (exit 0).
+2. A terminal provider status is recorded (exit 0); when `completed` is
+   recorded, best-effort post-completion waiting-flag cleanup runs under the
+   short control lock (adding a housekeeping warning on contention without
+   failing the reconciled result; `failed` and `interrupted` keep existing
+   behavior).
 3. If the provider still reports the turn in progress, plain `recover`
    changes nothing (exit 6). `recover --interrupt` sends one
    `turn/interrupt` for that exact turn, drains terminal events for
@@ -254,11 +259,45 @@ contradicting activity) is never restored.
   is pending for the next turn only (a newer request replaces an older
   pending one; manual clears it). Both accept only `low` or `xhigh` in
   this first interface; `medium` and `high` refuse.
-- `worker register` records a worker; `worker wait` marks the lead as
-  waiting; `worker terminal` records one terminal event and queues one
-  review wakeup. Duplicate terminal events for the same worker refuse.
+- `worker register` records a worker (clearing any obsolete persisted
+  `waiting` flag when every existing worker is terminal and no wakeup
+  remains, so registration alone without `worker wait` never resurrects a
+  stale wait while genuine active waits and pending wakeups stay intact);
+  `worker wait` marks the lead as waiting; `worker terminal` records one
+  terminal event and queues one review wakeup. Duplicate terminal events
+  for the same worker refuse.
 - `stop` sets STOP. Workers keep running; new turns refuse; there is no
   automatic or manual resume in this slice.
+- `retire --session ID --reason TEXT` explicitly retires an exact
+  proved-inactive session without starting a new session (zero provider
+  calls, zero process signals, no force/override option). It reuses the
+  recorded `coord/lead-effort/owner.json`, `coord/.locks/lead-session.lock`,
+  `coord/lead-effort/owner.lock`, `coord/lead-effort/<session>.lock`,
+  worker terminal receipts, and core turn state: retirement succeeds only
+  when the session is the current owner, the owned lease is free, session
+  `stopped` is true, every registered worker has a terminal receipt, and
+  no turn is `pending`, `running`, or `outcome_unknown`. `status` and
+  `recover` report which evidence is missing and the narrower supported
+  action whenever inactivity cannot be proved (treating an active local
+  lease and an unproved remote/unacknowledged turn separately).
+  The retirement is persisted with `owner_cleared=false` before the owner
+  record is touched; `coord/lead-effort/owner.json` is removed only when it
+  still names exactly this session, and `owner_cleared` becomes `true` only
+  after that removal (unlink plus directory sync) succeeded. A failed unlink
+  keeps the owner reservation, refuses with the original failure, and leaves
+  the record at `owner_cleared=false` — a failed attempt never claims durable
+  owner clearance. If the failure happens after the unlink (directory sync),
+  the file may be visibly absent but durability stays Unknown and the record
+  still reports `owner_cleared=false`; `status` and the `retire` report make
+  this incomplete clear explicit. An identical retry (or a crash between the
+  two storage writes) reconciles only the exact old owner; a newer owner is
+  left untouched. Retiring keeps `<session>.json`,
+  `coord/sessions/<session>.json`/`.jsonl` (conversation, partial output,
+  control choices, `Unknown` outcomes), session `stopped`, `coord/STOP`,
+  and account mappings intact; the historical session remains readable via
+  `--session`, and repeated identical `retire` calls are idempotent.
+  A later `start` follows normal owner, budget, and STOP checks. Event-driven
+  AUTO, Ocy, rollout, and desktop remain separate.
 - `recover` reconciles, and with `--interrupt` interrupts, one proven
   stale turn on the same thread (see below).
 - `output` reads the bounded ordered journal with explicit gap and
@@ -269,7 +308,11 @@ contradicting activity) is never restored.
 - `coord/lead-effort/owner.json` records the one managed lead session per
   workspace. A second `start` refuses while the recorded session is live;
   a stopped session may be replaced by an explicit new start. Unknown or
-  mismatched ownership refuses every control operation.
+  mismatched ownership refuses every control operation. `retire` removes this
+  record only when it names exactly the retired session, and the session's
+  retirement record reports `owner_cleared=true` only after that removal was
+  confirmed durable (`false` means the clear is incomplete or its durability
+  is Unknown, and the reservation is kept whenever the record is present).
 - Project STOP (`coord/STOP`), real installed off holds with expiry semantics
   (`$UNIO_CONF_DIR/off/<agent>`, `$HOME/.config/unio/off/<agent>`), read-only
   compatibility observation of `coord/off/<agent>`, and initialized project policy
