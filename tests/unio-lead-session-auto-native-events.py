@@ -73,9 +73,9 @@ LOG_PATH = Path(__LOG__)
 BEHAVIOR_PATH = Path(__BEHAVIOR__)
 STATE_PATH = Path(__STATE__)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-                  .replace('__LOADED__', json.dumps([THREAD]))
-                  .replace('__MODEL__', json.dumps(MODEL))
-                  .replace('__CWD__', json.dumps(str(self.root))))
+LOADED_DEFAULT = __LOADED__
+MODEL = __MODEL__
+IDLE_DEADLINE = 120.0
 
 
 def log(event, **facts):
@@ -251,19 +251,30 @@ def main():
                     for name, efforts in models.items()]
             reply({'id': request_id, 'result': {'data': data,
                                                  'nextCursor': None}})
-                  .replace('__LOADED__', json.dumps([THREAD]))
-                  .replace('__MODEL__', json.dumps(MODEL))
-                  .replace('__CWD__', json.dumps(str(self.root))))
+        elif method == 'thread/read':
+            thread_id = params.get('threadId')
+            state = load_state()
+            effort = behavior().get('read_effort')
+            if effort is None:
+                effort = state.get('efforts', {}).get(thread_id, 'medium')
+            reply({'id': request_id, 'result': {'thread': {
+                'id': thread_id,
+                'status': {'type': behavior().get('read_status', 'idle')},
+                'reasoningEffort': effort,
+                'model': behavior().get('read_model', MODEL),
+                'cwd': __CWD__,
+                'turns': []}}})
         elif method == 'thread/turns/list':
             turn = behavior().get('turn')
             data = [] if turn is None else [turn]
             reply({'id': request_id, 'result': {'data': data,
                                                  'nextCursor': None}})
-        elif method == 'feature/list':
+        elif method == 'experimentalFeature/list':
             features = behavior().get('features', [{
                 'name': 'step_model_switching', 'enabled': False,
                 'stage': 'underDevelopment'}])
-            reply({'id': request_id, 'result': {'features': features}})
+            reply({'id': request_id, 'result': {'data': features,
+                                                 'nextCursor': None}})
         elif method == 'thread/settings/update':
             state = load_state()
             state.setdefault('efforts', {})[params.get('threadId')] = \\

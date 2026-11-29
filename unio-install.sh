@@ -31447,6 +31447,8 @@ def _cwd_membership(root, cwd):
     """
     if not isinstance(cwd, str) or not cwd:
         return 'thread cwd is absent or invalid'
+    if not os.path.isabs(cwd):
+        return 'thread cwd is not absolute'
     root_real = os.path.realpath(str(root))
     cur = os.path.realpath(cwd)
     if not os.path.isdir(cur):
@@ -32647,32 +32649,26 @@ def decide(context, facts, quiet_polls, ceiling):
     turn = facts['turn']
     running = status == 'active' and (turn is None
                                       or turn['status'] == 'inProgress')
+    wake_ack_before_observation = context['wake_ack']
     if context['wake'] and not context['wake_ack'] \
             and facts['status'] == 'idle' \
             and facts['native_fresh'] == clamp_ceiling('xhigh', ceiling) \
             and facts['native_requested'] == clamp_ceiling('xhigh', ceiling) \
             and facts['native_ack'] == 'acknowledged' \
-            and context.get('wake_at', '') != '' \
-            and facts.get('native_ack_at', '') >= context.get('wake_at', ''):
-        # Concrete FRESH native evidence only: the latch arms from a
-        # fresh idle reading whose native requested level matches the
-        # wake target AND an acknowledgement confirmed applicable for
-        # THIS wake (the acknowledged receipt is not older than the
-        # latched wake - a stale persisted acknowledged pair, an active
-        # turn, a pending Low, unknown data or a failed reception never
-        # arm it). The queued choice or the setter outcome alone (an
-        # unanswered RPC, an 'unavailable' rejection, an empty transport
-        # ack) is intent, never application. Retirement still waits for
-        # a subsequent observed turn boundary, never _settled alone
-        # ('unavailable' includes no native application).
+            and context.get('wake_at', '') != '':
+        # A matching idle native reading and acknowledged requested setting
+        # confirm application; timestamps do not invalidate that evidence.
+        # An empty legacy wake age remains a conservative anchor. The
+        # queued choice or setter outcome alone is intent, never application.
         context['wake_ack'] = True
 
     def adopt_boundary(turn_status):
         # A turn boundary: adopt the metadata and reset the quiet count.
-        # An unacknowledged wake is never consumed by the adoption.
+        # A wake armed on this observation cannot retire at this boundary.
         context['turn_status'] = turn_status
         context['quiet'] = 0
-        if context['wake'] and context['wake_ack']:
+        if (context['wake'] and context['wake_ack']
+                and wake_ack_before_observation):
             context['wake'] = False
             context['wake_ack'] = False
             context['wake_at'] = ''

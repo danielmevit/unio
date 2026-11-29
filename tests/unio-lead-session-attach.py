@@ -1577,13 +1577,14 @@ def run_suite(base):
     honest_ws = Workspace(base)
     honest_ws.behavior({'read_foreign_id_after_settings': True})
     payload, _, code = honest_ws.attach(THREAD, '--effort', 'xhigh')
-    assert code == 0 and payload['requested']['ack'] == 'acknowledged'
+    assert code == 6 and payload['requested']['ack'] == 'uncertain'
+    assert payload['native']['effort'] is None
     record = honest_ws.record()
     assert record['effort']['requested'] == 'xhigh'
-    assert record['effort']['ack'] == 'acknowledged'
-    # the post-apply reread failed: uncertainty stays honest - an
-    # explicitly Unknown anchor (never the knowingly stale pre-apply
-    # 'medium') and the acknowledged delivery fact itself unchanged.
+    assert record['effort']['ack'] == 'uncertain'
+    # the failed post-apply reread is reported as uncertain, with an
+    # explicitly Unknown native anchor (never the knowingly stale
+    # pre-apply 'medium').
     assert record['native']['effort'] is None
     assert record['native']['updated_at']
     honest_ws.behavior({})

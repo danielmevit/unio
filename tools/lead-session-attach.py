@@ -1595,6 +1595,8 @@ def _cwd_membership(root, cwd):
     """
     if not isinstance(cwd, str) or not cwd:
         return 'thread cwd is absent or invalid'
+    if not os.path.isabs(cwd):
+        return 'thread cwd is not absolute'
     root_real = os.path.realpath(str(root))
     cur = os.path.realpath(cwd)
     if not os.path.isdir(cur):

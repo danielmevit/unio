@@ -280,11 +280,12 @@ def main():
             data = [] if turn is None else [turn]
             reply({'id': request_id, 'result': {'data': data,
                                                  'nextCursor': None}})
-        elif method == 'feature/list':
+        elif method == 'experimentalFeature/list':
             features = behavior().get('features', [{
                 'name': 'step_model_switching', 'enabled': False,
                 'stage': 'underDevelopment'}])
-            reply({'id': request_id, 'result': {'features': features}})
+            reply({'id': request_id, 'result': {'data': features,
+                                                 'nextCursor': None}})
         elif method == 'thread/settings/update':
             mode = behavior().get('settings', 'ok')
             if mode == 'silence':

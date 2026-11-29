@@ -295,11 +295,12 @@ def main():
             data = [] if turn is None else [turn]
             reply({'id': request_id, 'result': {'data': data,
                                                  'nextCursor': None}})
-        elif method == 'feature/list':
+        elif method == 'experimentalFeature/list':
             features = behavior().get('features', [{
                 'name': 'step_model_switching', 'enabled': False,
                 'stage': 'underDevelopment'}])
-            reply({'id': request_id, 'result': {'features': features}})
+            reply({'id': request_id, 'result': {'data': features,
+                                                 'nextCursor': None}})
         elif method == 'thread/settings/update':
             mode = behavior().get('settings', 'ok')
             if mode == 'silence':
@@ -792,7 +793,7 @@ def scenario_wire(base):
     assert 'underDevelopment' in (payload['feature']['stage'] or '')
     names = {rec['method'] for rec in ws.wire() if rec.get('event') == 'rpc'}
     assert 'thread/settings/update' not in names
-    assert 'thread/turns/list' in names and 'feature/list' in names
+    assert 'thread/turns/list' in names and 'experimentalFeature/list' in names
     attach = ws.attach_record()
     assert attach is not None and attach['thread_id'] == THREAD
     assert attach['effort']['requested'] is None
@@ -849,7 +850,7 @@ def scenario_wire(base):
                                             'thread/turns/list'}, methods
         assert len(methods) % 3 == 0 and len(methods) >= 3, methods
         assert 'thread/settings/update' not in methods
-        assert 'feature/list' not in methods and 'model/list' not in methods
+        assert 'experimentalFeature/list' not in methods and 'model/list' not in methods
         print('  ok    no extra calls: settled decisions are never re-sent '
               'and each steady-state cycle is exactly one bounded read burst '
               '(%d RPCs, %d cycles)' % (len(methods), len(methods) // 3),
@@ -1728,15 +1729,22 @@ def scenario_latch_repro(base):
     assert au.decide(context, facts, 2, ceiling) is None
     assert context['turn_id'] == 't3'
     assert context['wake'] is True and context['wake_ack'] is False
-    # a stale acknowledgement older than the wake never arms the latch,
-    # even with a matching fresh idle reading.
+    # A matching idle native reading and acknowledged setting arm the
+    # latch even when the acknowledgement timestamp predates this wake.
     facts = dict(facts, native_fresh='xhigh')
     assert au.decide(context, facts, 2, ceiling) is None
-    assert context['wake'] is True and context['wake_ack'] is False
-    # fresh matching idle native evidence plus an acknowledgement that
-    # postdates the wake arms the latch; idle polls still hold it.
-    facts = dict(facts, native_ack_at='2026-11-29T16:52:10Z')
-    assert au.decide(context, facts, 2, ceiling) is None
+    assert context['wake'] is True and context['wake_ack'] is True
+    # A latch armed on the current observation cannot retire on that
+    # observation's same boundary.
+    context = au._fresh_context()
+    context.update({'turn_id': 't2', 'turn_status': 'inProgress',
+                    'wake': True, 'wake_ack': False,
+                    'wake_at': '2026-11-29T16:51:59Z', 'quiet': 0})
+    boundary_facts = dict(
+        base_facts, status='idle', native_fresh='xhigh',
+        turn={'id': 't3', 'status': 'completed'})
+    assert au.decide(context, boundary_facts, 2, ceiling) is None
+    assert context['turn_id'] == 't3'
     assert context['wake'] is True and context['wake_ack'] is True
     # retirement only at a subsequent observed turn boundary.
     facts = dict(facts, status='active',
