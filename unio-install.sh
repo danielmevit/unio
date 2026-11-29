@@ -31621,6 +31621,8 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason,
         record['pending'] = None
         if reading is not None:
             _observe(record, reading)
+    elif ack == 'uncertain':
+        record['native'] = {'effort': None, 'updated_at': _now()}
     return ack, code
 
 
@@ -31830,6 +31832,7 @@ def cmd_attach(root, args):
                 _observe_record_after_apply(conn, record, thread_id)
                 with _record_guard(root):
                     _save_record(root, record)
+                payload['native_requested_effort'] = record['native']['effort']
                 payload['requested'] = _requested_view(record)
                 payload['control_capability'] = record['effort']['ack']
                 if ack == 'acknowledged':
@@ -31851,8 +31854,8 @@ def cmd_attach(root, args):
                     human_note = ('; effort update acknowledgement UNKNOWN')
             human = ('attach: thread attached (status idle, native '
                      'requested effort %s, ceiling %s)%s'
-                     % (reading['reasoning_effort'] or 'Unknown', ceiling,
-                        human_note))
+                     % (payload['native_requested_effort'] or 'Unknown',
+                        ceiling, human_note))
             return _emit(args, payload, human, exit_code=exit_code)
         finally:
             conn.close()

@@ -1578,19 +1578,19 @@ def run_suite(base):
     honest_ws.behavior({'read_foreign_id_after_settings': True})
     payload, _, code = honest_ws.attach(THREAD, '--effort', 'xhigh')
     assert code == 6 and payload['requested']['ack'] == 'uncertain'
-    assert payload['native']['effort'] is None
+    assert payload['native_requested_effort'] is None
     record = honest_ws.record()
     assert record['effort']['requested'] == 'xhigh'
     assert record['effort']['ack'] == 'uncertain'
-    # the failed post-apply reread is reported as uncertain, with an
-    # explicitly Unknown native anchor (never the knowingly stale
-    # pre-apply 'medium').
+    # the wrong-thread post-write readback is reported as uncertain,
+    # with an explicitly Unknown native anchor (never the knowingly
+    # stale pre-write 'medium').
     assert record['native']['effort'] is None
     assert record['native']['updated_at']
     honest_ws.behavior({})
-    print('  ok    a failed post-apply reread persists an explicitly '
-          'Unknown anchor instead of a knowingly stale pre-apply '
-          'effort; the acknowledged delivery fact never changes', flush=True)
+    print('  ok    a wrong-thread post-write readback persists an '
+          'explicitly Unknown anchor instead of a knowingly stale '
+          'pre-write effort; the uncertain receipt is preserved', flush=True)
 
     print('a queued pending choice is consumed, never discarded',
           flush=True)
