@@ -31418,7 +31418,65 @@ def _observe(record, reading):
                        'updated_at': _now()}
 
 
-def _apply_effort(root, conn, record, thread_id, effort, source, reason):
+def _same_identity(path_a, path_b):
+    """Filesystem identity (samefile); False when either path is
+    unresolvable - a case alias on a Windows drive mount and a symlinked
+    path are judged by their physical target, never by spelling."""
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+WS_CWD_WALK_BOUND = 64
+
+
+def _cwd_membership(root, cwd):
+    """Physical workspace-membership verdict for a daemon thread cwd.
+
+    Returns None when the cwd is a verified physical member of the
+    coordination root - the root itself, a plain non-Git directory inside
+    it, a direct-child main clone (any name) or a direct child of ``wt/`` -
+    exactly the ``find_root`` main-layout authority. The check is
+    filesystem identity based (samefile/canonical paths), so a case
+    alias on the drive mount or a symlinked spelling of a valid workspace
+    path is accepted by its physical target, while a foreign path, an
+    unresolvable path, a symlink escape outside the workspace and a
+    nested unrelated Git repository are rejected before any AUTO write.
+    Any other layout returns a bounded refusal reason instead.
+    """
+    if not isinstance(cwd, str) or not cwd:
+        return 'thread cwd is absent or invalid'
+    root_real = os.path.realpath(str(root))
+    cur = os.path.realpath(cwd)
+    if not os.path.isdir(cur):
+        return ('thread cwd %s does not resolve to an existing directory '
+                '(unresolved or symlink-escaped)' % cwd)
+    boundary = None
+    for _ in range(WS_CWD_WALK_BOUND):
+        if _same_identity(cur, root_real):
+            if boundary is not None:
+                owner = os.path.dirname(boundary)
+                if not (_same_identity(owner, root_real)
+                        or _same_identity(owner,
+                                          os.path.join(root_real, 'wt'))):
+                    return ('thread cwd %s sits inside the unrelated Git '
+                            'repository %s; only direct-child main clones '
+                            'and wt/ worktrees of this workspace are '
+                            'controlled' % (cwd, boundary))
+            return None
+        if boundary is None and os.path.exists(os.path.join(cur, '.git')):
+            boundary = cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return ('thread cwd %s is not physically inside this '
+                    'workspace %s' % (cwd, root_real))
+        cur = parent
+    return 'thread cwd membership is unresolved (path depth bound exceeded)'
+
+
+def _apply_effort(root, conn, record, thread_id, effort, source, reason,
+                  prewrite_cwd=None):
     """One bounded thread/settings/update with a durable attempt receipt.
 
     The journal is first VERIFIED to have durable room for BOTH receipt
@@ -31436,6 +31494,14 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
     with its outcome Unknown — never as 'no settings call was made';
     the dangling intent then blocks further updates until the owner
     resolves it explicitly, so no invented completion ever happens.
+    An AUTOMATIC write additionally requires verified pre-write native
+    evidence (the caller's fresh reading: the exact requested thread
+    identity read idle with a physically verified workspace cwd) and
+    re-verifies the exact same resolved cwd plus a fresh idle status on
+    the typed post-setter readback; an unverifiable readback is durable
+    uncertainty, never success. The wire acknowledgement alone (an
+    empty settings result) is transport only and never application
+    evidence.
     """
     dangling = _journal_dangling(root, thread_id)
     if dangling is not None:
@@ -31447,6 +31513,20 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
                       'before any further update'
                       % (dangling['attempt'], dangling['requested'],
                          dangling['at']))
+    if source == 'auto':
+        # Pre-write AUTO evidence: a fresh idle reading of the exact
+        # requested thread, physically inside this workspace. A missing
+        # reading or an unverified cwd refuses with ZERO settings calls;
+        # explicit manual legacy handling for truly absent fields stays
+        # limited to the non-automatic sources.
+        if prewrite_cwd is None:
+            raise Refusal('an automatic settings write requires the fresh '
+                          'pre-write thread reading; refusing with zero '
+                          'settings calls')
+        member_error = _cwd_membership(root, prewrite_cwd)
+        if member_error is not None:
+            raise Refusal(member_error + '; refusing the automatic '
+                          'settings write with zero calls')
     attempt = _journal_next_attempt(root, thread_id)
     intent = {'v': JOURNAL_VERSION, 'kind': 'intent', 'attempt': attempt,
               'at': _now(), 'thread_id': thread_id, 'source': source,
@@ -31475,25 +31555,40 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
             status_type = reading.get('status_type')
             read_effort = reading.get('reasoning_effort')
             read_cwd = reading.get('cwd')
-            expected_ws = str(root)
-            expected_ws_resolved = str(Path(root).resolve())
-
             if status_type != 'idle':
                 ack, code, error = 'uncertain', 6, (
                     'readback thread status is %s (expected idle)' % status_type)
-            elif read_cwd is not None and read_cwd not in (expected_ws, expected_ws_resolved, record.get('workspace')):
-                ack, code, error = 'uncertain', 6, (
-                    'readback thread workspace %s does not match expected %s'
-                    % (read_cwd, expected_ws))
-            elif read_effort is None:
-                ack, code, error = 'uncertain', 6, (
-                    'readback native reasoning effort omitted or null')
-            elif read_effort != effort:
-                ack, code, error = 'uncertain', 6, (
-                    'readback native effort %s does not match requested %s'
-                    % (read_effort, effort))
             else:
-                ack, code, error = 'acknowledged', 0, None
+                member_error = None
+                if source == 'auto':
+                    # The exact same resolved workspace cwd is verified
+                    # after the setter too; an absent field is not
+                    # legacy-compatible for an automatic write because
+                    # it cannot be verified at all.
+                    member_error = (_cwd_membership(root, read_cwd)
+                                    if read_cwd is not None
+                                    else 'the readback omitted the '
+                                         'thread cwd')
+                    if member_error is None \
+                            and not _same_identity(read_cwd, prewrite_cwd):
+                        member_error = (
+                            'the readback thread cwd %s is not the exact '
+                            'same resolved pre-write workspace path'
+                            % read_cwd)
+                elif read_cwd is not None:
+                    member_error = _cwd_membership(root, read_cwd)
+                if member_error is not None:
+                    ack, code, error = 'uncertain', 6, ('readback '
+                                                         + member_error)
+                elif read_effort is None:
+                    ack, code, error = 'uncertain', 6, (
+                        'readback native reasoning effort omitted or null')
+                elif read_effort != effort:
+                    ack, code, error = 'uncertain', 6, (
+                        'readback native effort %s does not match requested %s'
+                        % (read_effort, effort))
+                else:
+                    ack, code, error = 'acknowledged', 0, None
 
     error = _bounded_utf8(error, JOURNAL_ERROR_BOUND)
     _apply_effort.last_error = error
@@ -32524,9 +32619,10 @@ def decide(context, facts, quiet_polls, ceiling):
       next substantive turn (clamped to the ceiling). The wake is
       latched: it survives routine active turns, turns missed between
       polls, apply deferrals, nonacknowledged native results and stale
-      pending choices, and retires ONLY after the native requested level
-      for the wake target is concretely acknowledged AND a subsequent
-      turn boundary is observed;
+      pending choices, and retires ONLY after the wake target is
+      concretely acknowledged through a FRESH matching idle native
+      reading AND a subsequent turn boundary is observed; a stale
+      acknowledged pair never arms or retires the latch;
     - a running substantive turn is never relabelled, and a routine
       active or unseen turn never queues or emits XHIGH on its own: mere
       activity only resets the quiet count;
@@ -32552,14 +32648,23 @@ def decide(context, facts, quiet_polls, ceiling):
     running = status == 'active' and (turn is None
                                       or turn['status'] == 'inProgress')
     if context['wake'] and not context['wake_ack'] \
+            and facts['status'] == 'idle' \
+            and facts['native_fresh'] == clamp_ceiling('xhigh', ceiling) \
             and facts['native_requested'] == clamp_ceiling('xhigh', ceiling) \
-            and facts['native_ack'] == 'acknowledged':
-        # Concrete native evidence only: the queued choice or the setter
-        # outcome alone (an unanswered RPC, an 'unavailable' rejection) is
-        # intent, never application. The acknowledged matching level arms
-        # the latch; retirement still waits for a subsequent observed
-        # turn boundary, never _settled alone ('unavailable' includes no
-        # native application).
+            and facts['native_ack'] == 'acknowledged' \
+            and context.get('wake_at', '') != '' \
+            and facts.get('native_ack_at', '') >= context.get('wake_at', ''):
+        # Concrete FRESH native evidence only: the latch arms from a
+        # fresh idle reading whose native requested level matches the
+        # wake target AND an acknowledgement confirmed applicable for
+        # THIS wake (the acknowledged receipt is not older than the
+        # latched wake - a stale persisted acknowledged pair, an active
+        # turn, a pending Low, unknown data or a failed reception never
+        # arm it). The queued choice or the setter outcome alone (an
+        # unanswered RPC, an 'unavailable' rejection, an empty transport
+        # ack) is intent, never application. Retirement still waits for
+        # a subsequent observed turn boundary, never _settled alone
+        # ('unavailable' includes no native application).
         context['wake_ack'] = True
 
     def adopt_boundary(turn_status):
@@ -32570,11 +32675,13 @@ def decide(context, facts, quiet_polls, ceiling):
         if context['wake'] and context['wake_ack']:
             context['wake'] = False
             context['wake_ack'] = False
+            context['wake_at'] = ''
 
     if facts['new_wake']:
         context['quiet'] = 0
         context['wake'] = True
         context['wake_ack'] = False   # a fresh receipt re-arms the latch
+        context['wake_at'] = _now()   # the acknowledgement must postdate it
         return xhigh('attempt_terminal_wake',
                      'exact registered native attempt(s) %s reached an '
                      'immutable terminal receipt; XHIGH is selected before '
@@ -32643,9 +32750,13 @@ AUTO_SUSPENDED = ('', 'owner', 'native', 'stop', 'journal_full')
 FEATURE_KEYS = frozenset(('state', 'stage', 'observed_at'))
 FEATURE_STATES = ('unknown', 'disabled', 'enabled')
 CONTEXT_KEYS = frozenset(('turn_id', 'turn_status', 'quiet', 'wake',
-                          'wake_ack', 'seen_receipts', 'obsolete', 'watched'))
-LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched', 'wake_ack'))
-PRE_WAKE_ACK_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('wake_ack',))
+                          'wake_ack', 'wake_at', 'seen_receipts',
+                          'obsolete', 'watched'))
+LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched', 'wake_ack',
+                                                'wake_at'))
+PRE_WAKE_ACK_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('wake_ack',
+                                                      'wake_at'))
+PRE_WAKE_AT_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('wake_at',))
 WATCHED_KEYS = frozenset(('task', 'worker', 'attempt_id', 'state', 'woken'))
 CONTEXT_STATUSES = ('', 'inProgress', 'completed', 'failed', 'interrupted')
 DECISION_KEYS = frozenset(('effort', 'signal', 'reason', 'at'))
@@ -32738,12 +32849,18 @@ def _validate_auto_record(doc):
         context['watched'] = []
     if isinstance(context, dict) and set(context) == PRE_WAKE_ACK_CONTEXT_KEYS:
         context['wake_ack'] = False
+    if isinstance(context, dict) and set(context) == PRE_WAKE_AT_CONTEXT_KEYS:
+        context['wake_at'] = ''
     if not isinstance(context, dict) or set(context) != CONTEXT_KEYS:
         refuse()
     if context['turn_status'] not in CONTEXT_STATUSES:
         refuse()
     try:
         _bounded_or_empty(context['turn_id'], cx.ID_BOUND, 'turn id')
+    except at.Refusal:
+        refuse()
+    try:
+        _bounded_or_empty(context['wake_at'], 32, 'wake timestamp')
     except at.Refusal:
         refuse()
     for key in ('quiet', 'obsolete'):
@@ -33949,8 +34066,8 @@ def probe_feature(conn, thread_id):
 
 def _fresh_context():
     return {'turn_id': '', 'turn_status': '', 'quiet': 0, 'wake': False,
-            'wake_ack': False, 'seen_receipts': [], 'obsolete': 0,
-            'watched': []}
+            'wake_ack': False, 'wake_at': '', 'seen_receipts': [],
+            'obsolete': 0, 'watched': []}
 
 
 def _fresh_auto_record(root, thread_id, ceiling, poll_interval, quiet_polls,
@@ -34134,6 +34251,17 @@ def _maybe_decide(record, facts):
     return decision
 
 
+def _auto_ack_blocked(attach_record):
+    """An unresolved ambiguous AUTOMATIC acknowledgement blocks every
+    future automatic settings write of ANY level until the explicit
+    owner resolution (`auto resume` / `attach auto`); the ambiguous
+    attempt keeps its receipt and is never silently completed."""
+    target = attach_record['effort']
+    return (target['source'] == 'auto'
+            and target['ack'] == 'uncertain'
+            and target['owner_acknowledged'] is None)
+
+
 def _settled(attach_record, effort):
     """A settled (requested, ack) pair is never re-sent (no extra calls).
 
@@ -34166,6 +34294,14 @@ def _apply_due(root, record, attach_record, status):
     if status == 'active':
         pending = attach_record['pending']
         return pending is None or pending['effort'] != effort
+    if _auto_ack_blocked(attach_record):
+        record['last_cycle_error'] = (
+            'the previous AUTOMATIC update of %s has an unresolved '
+            'ambiguous acknowledgement that the owner has not resolved: '
+            'no blind retry and no automatic settings write of ANY level '
+            'happens until unio lead-session auto resume'
+            % attach_record['effort']['requested'])
+        return False
     settled = _settled(attach_record, effort)
     if settled == 'blocked':
         record['last_cycle_error'] = (
@@ -34236,9 +34372,42 @@ def _apply_decision(root, record, attach_record, conn, thread_id, decision,
             'resolves it with unio lead-session auto resume'
             % dangling['attempt'])
         return 'skipped'
+    if _auto_ack_blocked(attach_record):
+        record['last_cycle_error'] = (
+            'the previous AUTOMATIC update of %s has an unresolved '
+            'ambiguous acknowledgement that the owner has not resolved: '
+            'no blind retry and no automatic settings write of ANY level '
+            'happens until unio lead-session auto resume'
+            % attach_record['effort']['requested'])
+        return 'skipped'
+    # Pre-write AUTO evidence: the exact requested thread identity read
+    # fresh and IDLE with a physically verified workspace cwd (samefile/
+    # canonical identity, find_root main-layout authority). A foreign,
+    # unresolved, symlink-escaped or nested unrelated Git cwd refuses
+    # with ZERO settings calls.
+    try:
+        reading = conn.read_loaded_thread(thread_id)
+    except (at.Refusal, at.ProviderRejected) as exc:
+        record['last_cycle_error'] = at._bounded_utf8(
+            'the fresh pre-write thread reading failed (%s); no automatic '
+            'settings call was made' % exc, 256)
+        return 'skipped'
+    if reading['status_type'] != 'idle':
+        record['last_cycle_error'] = (
+            'the thread is no longer idle at the automatic apply boundary '
+            '(status %s); the choice stays pending and the running turn is '
+            'never relabelled' % reading['status_type'])
+        return 'skipped'
+    prewrite_cwd = reading.get('cwd')
+    member_error = (at._cwd_membership(root, prewrite_cwd)
+                    if prewrite_cwd is not None
+                    else 'the fresh pre-write reading omitted the thread cwd')
+    if member_error is not None:
+        record['last_cycle_error'] = at._bounded_utf8(
+            member_error + '; no automatic settings call was made', 256)
+        return 'skipped'
     # Advertisement honesty, exactly like the 0.5.33 phase path: no level
     # substitution; the thread's own model must advertise the level.
-    reading = conn.read_loaded_thread(thread_id)
     model = reading['model']
     if not isinstance(model, str) or not model:
         record['last_cycle_error'] = ('the thread does not expose its '
@@ -34252,7 +34421,8 @@ def _apply_decision(root, record, attach_record, conn, thread_id, decision,
             '(advertised: %s)' % (effort, ', '.join(advertised)))
         return 'skipped'
     ack, _code = at._apply_effort(root, conn, attach_record, thread_id,
-                                  effort, 'auto', reason)
+                                  effort, 'auto', reason,
+                                  prewrite_cwd=prewrite_cwd)
     at._observe_record_after_apply(conn, attach_record, thread_id)
     with at._record_guard(root):
         at._save_record(root, attach_record)
@@ -34350,12 +34520,11 @@ def observe_cycle(root, record):
                 'observation stays uncertain')
         read_cwd = reading.get('cwd')
         if read_cwd is not None:
-            expected_ws = str(root)
-            expected_ws_resolved = str(Path(root).resolve())
-            if read_cwd not in (expected_ws, expected_ws_resolved, record.get('workspace')):
-                record['last_cycle_error'] = (
-                    'thread workspace %s does not match expected %s; '
-                    'skipping mutation' % (read_cwd, root))
+            member_error = at._cwd_membership(root, read_cwd)
+            if member_error is not None:
+                record['last_cycle_error'] = at._bounded_utf8(
+                    member_error + '; skipping every automatic mutation',
+                    256)
                 return record
         if record['feature']['state'] == 'unknown':
             feature = probe_feature(conn, thread_id)
@@ -34411,6 +34580,8 @@ def observe_cycle(root, record):
                                if attach_record['pending'] else None),
             'native_requested': attach_record['effort']['requested'],
             'native_ack': attach_record['effort']['ack'],
+            'native_fresh': fresh,
+            'native_ack_at': attach_record['effort']['updated_at'],
         }
         _maybe_decide(record, facts)
         if new_wake:
