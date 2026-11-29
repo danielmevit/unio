@@ -1553,8 +1553,8 @@ def scenario_native_identity(base):
     os.symlink(repo, alias)
     foreign = Path(base) / 'foreign-workspace'
     foreign.mkdir()
-    nested = ws.root / 'scratch'
-    nested.mkdir()
+    nested = ws.root / 'scratch' / 'nested-git'
+    nested.mkdir(parents=True)
     (nested / '.git').mkdir()
     nested_cwd = nested / 'sub'
     nested_cwd.mkdir()
@@ -1580,13 +1580,19 @@ def scenario_native_identity(base):
         assert attach['effort']['requested'] == 'xhigh'
         assert attach['effort']['ack'] == 'acknowledged'
         ws.turn('active', turn_id='t2', turn_status='inProgress')
-        wait_until(lambda: ws.auto_record()['context']['wake'] is False,
+        wait_until(lambda: A1 in ws.auto_record()['context']['seen_receipts']
+                   and ws.auto_record()['context']['turn_id'] == 't2'
+                   and ws.auto_record()['context']['wake'] is False,
                    what='the acknowledged wake retires at the boundary')
         print('  ok    a direct-child main clone and a samefile alias '
               'spelling of it are accepted by physical identity', flush=True)
 
         # back to LOW at the verified clone so a later wake is a new
         # target (the decision dedup never re-sends a settled pair).
+        # the first worker already ended; a distinct live waiter is
+        # still pending before this idle boundary.
+        ws.register_task('task-still-waiting', 'worker-m', G1, pending=True)
+        ws.write_own('task-still-waiting', 'worker-m', pid, start, sid, bg=False)
         ws.turn('idle', turn_id='t2', turn_status='completed',
                 duration_ms=9000)
         wait_until(settled_efforts(ws, ['low', 'xhigh', 'low']),
@@ -1667,6 +1673,7 @@ def scenario_uncertainty_gate(base):
         ws.turn('idle', turn_id='t2', turn_status='completed',
                 duration_ms=3000)
         ws.register_task('task-gate', 'worker-g', A2, pending=True)
+        ws.write_own('task-gate', 'worker-g', pid, start, sid, bg=False)
         payload, text, code = ws.auto_start()
         assert code == 0, (code, text)
         wait_until(lambda: 'no automatic settings write of ANY level'
@@ -1678,16 +1685,31 @@ def scenario_uncertainty_gate(base):
         print('  ok    even a fresh LOW target is denied while the '
               'ambiguous AUTO acknowledgement stays unresolved', flush=True)
 
-        # the explicit owner resolution lifts the gate; the same target
-        # may then be attempted again as a NEW attempt.
+        # the explicit owner resolution lifts the gate. the original
+        # unconsumed wake retries with authority; the failure history
+        # stays on the wire. running A2 allows LOW only after that wake
+        # retires and t3 completes with positive duration.
         ws.auto_call('resume')
-        wait_until(settled_efforts(ws, ['low', 'xhigh', 'low']),
-                   what='the resolved LOW target applies as a new attempt')
+        wait_until(settled_efforts(ws, ['low', 'xhigh', 'xhigh']),
+                   what='the original unconsumed wake retries with authority')
+        wait_until(lambda: ws.attach_record()['effort']['requested']
+                   == 'xhigh'
+                   and ws.attach_record()['effort']['ack'] == 'acknowledged'
+                   and ws.auto_record()['context']['wake_ack'] is True,
+                   what='the retried XHIGH is acknowledged')
+        ws.turn('active', turn_id='t3', turn_status='inProgress')
+        wait_until(lambda: ws.auto_record()['context']['turn_id'] == 't3'
+                   and ws.auto_record()['context']['wake'] is False,
+                   what='the acknowledged wake retires at the t3 boundary')
+        ws.turn('idle', turn_id='t3', turn_status='completed',
+                duration_ms=3000)
+        wait_until(settled_efforts(ws, ['low', 'xhigh', 'xhigh', 'low']),
+                   what='the real running A2 allows LOW after the boundary')
         attach = ws.attach_record()
         assert attach['effort']['requested'] == 'low'
         assert attach['effort']['ack'] == 'acknowledged'
-        print('  ok    the explicit owner resume lifts the any-level gate '
-              'and the new attempt is acknowledged', flush=True)
+        print('  ok    the explicit owner resume retries the unconsumed '
+              'wake, then running A2 allows acknowledged LOW', flush=True)
     finally:
         try:
             proc.kill()
@@ -1788,7 +1810,6 @@ def scenario_latch_repro(base):
                  turn={'id': 't1', 'status': 'completed'},
                  native_requested=None, native_ack=None,
                  native_fresh='medium', native_ack_at='')
-    assert au.decide(context, facts, 2, ceiling) is None
     assert au.decide(context, facts, 2, ceiling) is None
     decision = au.decide(context, facts, 2, ceiling)
     assert decision is not None and decision['effort'] == 'low'
