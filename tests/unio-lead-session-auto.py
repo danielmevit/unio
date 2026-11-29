@@ -84,6 +84,7 @@ STATE_PATH = Path(__STATE__)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 LOADED_DEFAULT = __LOADED__
 MODEL = __MODEL__
+CWD_DEFAULT = __CWD__
 IDLE_DEADLINE = 120.0
 
 
@@ -266,12 +267,20 @@ def main():
             effort = behavior().get('read_effort')
             if effort is None:
                 effort = state.get('efforts', {}).get(thread_id, 'medium')
-            reply({'id': request_id, 'result': {'thread': {
-                'id': thread_id,
+            read_id = behavior().get('read_foreign_id', thread_id)
+            if (behavior().get('read_foreign_id_after_settings')
+                    and thread_id in state.get('efforts', {})):
+                read_id = __OTHER__
+            read_cwd = behavior().get('read_cwd', CWD_DEFAULT)
+            thread_doc = {
+                'id': read_id,
                 'status': {'type': behavior().get('read_status', 'idle')},
                 'reasoningEffort': effort,
                 'model': behavior().get('read_model', MODEL),
-                'turns': []}}})
+                'turns': []}
+            if read_cwd is not None:
+                thread_doc['cwd'] = read_cwd
+            reply({'id': request_id, 'result': {'thread': thread_doc}})
         elif method == 'thread/turns/list':
             if behavior().get('turns_malformed'):
                 reply({'id': request_id, 'result': {
@@ -379,9 +388,22 @@ def call_retry(argv, tries=40):
 
 
 def wait_until(pred, timeout=25.0, step=0.05, what='condition'):
+    """Bounded wait; tolerant of a pre-observer state file being absent.
+
+    A reader whose record is not on disk yet (the observer has not saved
+    its first state) raises TypeError/AttributeError/KeyError on the
+    None document; that is a 'not yet' verdict, never a failure: the wait
+    keeps polling until the same bounded timeout. This tolerance never
+    relaxes an assertion of successful start or any post-wait check -
+    a condition that never appears still times out.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if pred():
+        try:
+            done = pred()
+        except (TypeError, AttributeError, KeyError):
+            done = False
+        if done:
             return
         time.sleep(step)
     raise AssertionError('timed out waiting for ' + what)
@@ -442,7 +464,9 @@ class Workspace:
                   .replace('__BEHAVIOR__', json.dumps(str(self.behavior_path)))
                   .replace('__STATE__', json.dumps(str(self.state_path)))
                   .replace('__LOADED__', json.dumps([THREAD, OTHER]))
-                  .replace('__MODEL__', json.dumps(MODEL)))
+                  .replace('__MODEL__', json.dumps(MODEL))
+                  .replace('__CWD__', json.dumps(str(self.root)))
+                  .replace('__OTHER__', json.dumps(OTHER)))
         self.binary.write_text(script, encoding='utf-8')
         os.chmod(self.binary, 0o700)
         self.behavior_path.write_text('{}', encoding='utf-8')
@@ -1516,6 +1540,256 @@ def scenario_ack_wake_latch(base):
     assert_same_thread(ws2)
 
 
+def scenario_native_identity(base):
+    ws = Workspace(base)
+    print('native workspace identity: physical membership by samefile/'
+          'canonical paths, zero calls for foreign or nested-Git cwds',
+          flush=True)
+    repo = ws.root / 'repo'
+    repo.mkdir()
+    (repo / '.git').mkdir()
+    alias = Path(base) / (ws.root.name + '-alias')
+    os.symlink(repo, alias)
+    foreign = Path(base) / 'foreign-workspace'
+    foreign.mkdir()
+    nested = ws.root / 'scratch'
+    nested.mkdir()
+    (nested / '.git').mkdir()
+    nested_cwd = nested / 'sub'
+    nested_cwd.mkdir()
+    ws.behavior({'read_cwd': str(repo)})
+    ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=3000)
+    proc, pid, start, sid = ws.live_child()
+    try:
+        ws.register_task('task-ident', 'worker-i', A1, pending=True)
+        ws.write_own('task-ident', 'worker-i', pid, start, sid, bg=False)
+        start_controller(ws)
+        wait_until(settled_efforts(ws, ['low']),
+                   what='LOW applies at a direct-child main-clone cwd')
+
+        # samefile alias acceptance: the daemon reports the clone through
+        # an alias spelling; canonical identity accepts it.
+        ws.behavior({'read_cwd': str(alias)})
+        ws.register_task('task-ident', 'worker-i', A1, pending=False)
+        ws.write_receipt('task-ident', 'worker-i', A1, exit_code=0)
+        ws.clear_own('task-ident', 'worker-i')
+        wait_until(settled_efforts(ws, ['low', 'xhigh']),
+                   what='the wake applies through the samefile alias cwd')
+        attach = ws.attach_record()
+        assert attach['effort']['requested'] == 'xhigh'
+        assert attach['effort']['ack'] == 'acknowledged'
+        ws.turn('active', turn_id='t2', turn_status='inProgress')
+        wait_until(lambda: ws.auto_record()['context']['wake'] is False,
+                   what='the acknowledged wake retires at the boundary')
+        print('  ok    a direct-child main clone and a samefile alias '
+              'spelling of it are accepted by physical identity', flush=True)
+
+        # back to LOW at the verified clone so a later wake is a new
+        # target (the decision dedup never re-sends a settled pair).
+        ws.turn('idle', turn_id='t2', turn_status='completed',
+                duration_ms=9000)
+        wait_until(settled_efforts(ws, ['low', 'xhigh', 'low']),
+                   what='LOW returns after the retired wake')
+
+        # a foreign cwd refuses with ZERO settings calls (pre-write).
+        ws.behavior({'read_cwd': str(foreign)})
+        ws.register_task('task-ident2', 'worker-i', B1, pending=False)
+        ws.write_receipt('task-ident2', 'worker-i', B1, exit_code=0)
+        wait_until(lambda: 'not physically inside this workspace'
+                   in (ws.auto_record()['last_cycle_error'] or ''),
+                   what='the foreign cwd is refused before any write')
+        time.sleep(0.5)
+        assert ws.efforts() == ['low', 'xhigh', 'low'], \
+            'a foreign thread cwd never receives an automatic write'
+
+        # a nested unrelated Git repository refuses the same way.
+        ws.behavior({'read_cwd': str(nested_cwd)})
+        wait_until(lambda: 'unrelated Git'
+                   in (ws.auto_record()['last_cycle_error'] or ''),
+                   what='the nested unrelated Git cwd is refused')
+        time.sleep(0.5)
+        assert ws.efforts() == ['low', 'xhigh', 'low'], \
+            'a nested unrelated Git cwd never receives an automatic write'
+        print('  ok    foreign and nested unrelated Git cwds block every '
+              'automatic write with zero settings calls', flush=True)
+
+        # restoring the verified member cwd lets the outstanding wake
+        # apply again (the refusal never erased the receipt evidence).
+        ws.behavior({'read_cwd': str(repo)})
+        wait_until(settled_efforts(ws, ['low', 'xhigh', 'low', 'xhigh']),
+                   what='the wake applies after the cwd is verified again')
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    ws.stop_observer()
+    assert_forbidden_absent(ws)
+    assert_same_thread(ws)
+
+
+def scenario_uncertainty_gate(base):
+    ws = Workspace(base)
+    print('uncertainty gate: an unresolved ambiguous AUTO acknowledgement '
+          'denies automatic writes of ANY level until the owner resolves',
+          flush=True)
+    ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=3000)
+    proc, pid, start, sid = ws.live_child()
+    try:
+        ws.register_task('task-gate', 'worker-g', A1, pending=True)
+        ws.write_own('task-gate', 'worker-g', pid, start, sid, bg=False)
+        start_controller(ws)
+        wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
+
+        # the wake apply times out: durable uncertain intent, never success
+        ws.behavior({'settings': 'silence'})
+        ws.register_task('task-gate', 'worker-g', A1, pending=False)
+        ws.write_receipt('task-gate', 'worker-g', A1, exit_code=0)
+        ws.clear_own('task-gate', 'worker-g')
+        wait_until(lambda: ws.attach_record()['effort']['requested']
+                   == 'xhigh'
+                   and ws.attach_record()['effort']['ack'] == 'uncertain',
+                   timeout=30.0,
+                   what='the timed-out wake apply stays uncertain')
+        time.sleep(0.5)
+        assert len(ws.settings_calls()) == 2
+        print('  ok    the ambiguous AUTO acknowledgement is preserved as '
+              'durable uncertain intent (never invented success)', flush=True)
+
+        # a fresh observer run must not write ANY level while the
+        # ambiguity stays unresolved - not even a fresh LOW target.
+        ws.behavior({'settings': 'ok'})
+        receipt = (ws.root / 'coord' / 'results' / 'worker-g'
+                   / 'task-gate.attempts' / (A1 + '.json'))
+        receipt.unlink()
+        ws.stop_observer()
+        ws.turn('idle', turn_id='t2', turn_status='completed',
+                duration_ms=3000)
+        ws.register_task('task-gate', 'worker-g', A2, pending=True)
+        payload, text, code = ws.auto_start()
+        assert code == 0, (code, text)
+        wait_until(lambda: 'no automatic settings write of ANY level'
+                   in (ws.auto_record()['last_cycle_error'] or ''),
+                   what='the any-level denial is reported')
+        time.sleep(0.5)
+        assert ws.efforts() == ['low', 'xhigh'], \
+            'an unresolved ambiguous AUTO ack denies writes of any level'
+        print('  ok    even a fresh LOW target is denied while the '
+              'ambiguous AUTO acknowledgement stays unresolved', flush=True)
+
+        # the explicit owner resolution lifts the gate; the same target
+        # may then be attempted again as a NEW attempt.
+        ws.auto_call('resume')
+        wait_until(settled_efforts(ws, ['low', 'xhigh', 'low']),
+                   what='the resolved LOW target applies as a new attempt')
+        attach = ws.attach_record()
+        assert attach['effort']['requested'] == 'low'
+        assert attach['effort']['ack'] == 'acknowledged'
+        print('  ok    the explicit owner resume lifts the any-level gate '
+              'and the new attempt is acknowledged', flush=True)
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    ws.stop_observer()
+    assert_forbidden_absent(ws)
+    assert_same_thread(ws)
+
+
+def scenario_latch_repro(base):
+    """The deterministic synthetic-metadata repro: a stored acknowledged
+    pair never arms or retires a latched wake without matching fresh
+    native idle evidence (the exact GLM failure at db85574)."""
+    print('latch repro: stored acknowledged values, active turns, stale '
+          'acks and missed boundaries never erase the latched wake',
+          flush=True)
+    ceiling = 'xhigh'
+    context = au._fresh_context()
+    context.update({'turn_id': 't1', 'turn_status': 'completed',
+                    'wake': True, 'wake_ack': False,
+                    'wake_at': '2026-11-29T16:51:59Z', 'quiet': 0})
+    base_facts = {
+        'metadata_ok': True, 'status': 'active',
+        'turn': {'id': 't2', 'status': 'inProgress'},
+        'new_wake': [], 'waiting_verified': True, 'pending_effort': None,
+        'native_requested': 'xhigh', 'native_ack': 'acknowledged',
+        'native_fresh': 'medium',
+        'native_ack_at': '2026-11-29T16:51:00Z',
+    }
+    # the exact repro: a stored acknowledged pair, an ACTIVE observation
+    # and no matching fresh readback must not arm the latch.
+    assert au.decide(context, dict(base_facts), 2, ceiling) is None
+    assert context['wake'] is True and context['wake_ack'] is False
+    # a turn boundary wholly missed between polls must not retire the
+    # unarmed wake.
+    facts = dict(base_facts, status='idle',
+                 turn={'id': 't3', 'status': 'completed'})
+    assert au.decide(context, facts, 2, ceiling) is None
+    assert context['turn_id'] == 't3'
+    assert context['wake'] is True and context['wake_ack'] is False
+    # a stale acknowledgement older than the wake never arms the latch,
+    # even with a matching fresh idle reading.
+    facts = dict(facts, native_fresh='xhigh')
+    assert au.decide(context, facts, 2, ceiling) is None
+    assert context['wake'] is True and context['wake_ack'] is False
+    # fresh matching idle native evidence plus an acknowledgement that
+    # postdates the wake arms the latch; idle polls still hold it.
+    facts = dict(facts, native_ack_at='2026-11-29T16:52:10Z')
+    assert au.decide(context, facts, 2, ceiling) is None
+    assert context['wake'] is True and context['wake_ack'] is True
+    # retirement only at a subsequent observed turn boundary.
+    facts = dict(facts, status='active',
+                 turn={'id': 't4', 'status': 'inProgress'})
+    assert au.decide(context, facts, 2, ceiling) is None
+    assert context['wake'] is False and context['wake_ack'] is False
+    assert context['wake_at'] == ''
+    # an unknown wake age (a legacy record) never arms from stale data.
+    context = au._fresh_context()
+    context.update({'turn_id': 't1', 'turn_status': '', 'wake': True,
+                     'wake_ack': False, 'wake_at': '', 'quiet': 0})
+    assert au.decide(context, dict(facts, status='idle',
+                                    native_fresh='xhigh',
+                                    native_ack_at='2026-11-29T16:52:10Z'),
+                     2, ceiling) is None
+    assert context['wake'] is True and context['wake_ack'] is False
+    # a mere active turn never triggers XHIGH on its own.
+    context = au._fresh_context()
+    context.update({'turn_id': 't1', 'turn_status': 'completed'})
+    assert au.decide(context, dict(base_facts, new_wake=[]), 2,
+                     ceiling) is None
+    # a Low ceiling clamps the wake target and arms from matching low.
+    context = au._fresh_context()
+    facts = dict(base_facts, status='idle',
+                turn={'id': 't9', 'status': 'completed'},
+                new_wake=[A1], native_fresh='medium',
+                native_requested='low', native_ack='acknowledged',
+                native_ack_at='')
+    decision = au.decide(context, facts, 2, 'low')
+    assert decision is not None and decision['effort'] == 'low'
+    assert context['wake'] is True and context['wake_ack'] is False
+    facts = dict(facts, new_wake=[], native_fresh='low',
+                native_ack_at='2026-11-29T16:52:10Z')
+    assert au.decide(context, facts, 2, 'low') is None
+    assert context['wake_ack'] is True
+    # a verified quiet ongoing worker still allows Low when no wake is
+    # owed.
+    context = au._fresh_context()
+    context.update({'turn_id': 't1', 'turn_status': 'completed'})
+    facts = dict(base_facts, status='idle',
+                 turn={'id': 't1', 'status': 'completed'},
+                 native_requested=None, native_ack=None,
+                 native_fresh='medium', native_ack_at='')
+    assert au.decide(context, facts, 2, ceiling) is None
+    assert au.decide(context, facts, 2, ceiling) is None
+    decision = au.decide(context, facts, 2, ceiling)
+    assert decision is not None and decision['effort'] == 'low'
+    print('  ok    the latch arms only from matching fresh native idle '
+          'evidence with an applicable acknowledgement, retires only at '
+          'a subsequent observed boundary, and quiet Low still flows',
+          flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='lead-auto-') as base:
         try:
@@ -1523,6 +1797,9 @@ def main():
             scenario_wire(base)
             scenario_wake(base)
             scenario_ack_wake_latch(base)
+            scenario_native_identity(base)
+            scenario_uncertainty_gate(base)
+            scenario_latch_repro(base)
             scenario_manual(base)
             scenario_stop(base)
             scenario_failed_setter(base)

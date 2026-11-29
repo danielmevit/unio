@@ -73,9 +73,9 @@ LOG_PATH = Path(__LOG__)
 BEHAVIOR_PATH = Path(__BEHAVIOR__)
 STATE_PATH = Path(__STATE__)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-LOADED_DEFAULT = __LOADED__
-MODEL = __MODEL__
-IDLE_DEADLINE = 120.0
+                  .replace('__LOADED__', json.dumps([THREAD]))
+                  .replace('__MODEL__', json.dumps(MODEL))
+                  .replace('__CWD__', json.dumps(str(self.root))))
 
 
 def log(event, **facts):
@@ -251,18 +251,9 @@ def main():
                     for name, efforts in models.items()]
             reply({'id': request_id, 'result': {'data': data,
                                                  'nextCursor': None}})
-        elif method == 'thread/read':
-            thread_id = params.get('threadId')
-            state = load_state()
-            effort = behavior().get('read_effort')
-            if effort is None:
-                effort = state.get('efforts', {}).get(thread_id, 'medium')
-            reply({'id': request_id, 'result': {'thread': {
-                'id': thread_id,
-                'status': {'type': behavior().get('read_status', 'idle')},
-                'reasoningEffort': effort,
-                'model': behavior().get('read_model', MODEL),
-                'turns': []}}})
+                  .replace('__LOADED__', json.dumps([THREAD]))
+                  .replace('__MODEL__', json.dumps(MODEL))
+                  .replace('__CWD__', json.dumps(str(self.root))))
         elif method == 'thread/turns/list':
             turn = behavior().get('turn')
             data = [] if turn is None else [turn]
@@ -300,9 +291,15 @@ def run(argv, env, cwd, timeout=120):
 
 
 def wait_until(pred, timeout=30.0, step=0.05, what='condition'):
+    """Bounded wait; tolerant of a pre-observer state file being absent
+    (a None document raises on dereference: a 'not yet' verdict, never a
+    failure and never a relaxed assertion)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        val = pred()
+        try:
+            val = pred()
+        except (TypeError, AttributeError, KeyError):
+            val = None
         if val:
             return val
         time.sleep(step)
@@ -392,7 +389,8 @@ class PackagedHarness:
                   .replace('__BEHAVIOR__', json.dumps(str(self.behavior_path)))
                   .replace('__STATE__', json.dumps(str(self.proxy_state)))
                   .replace('__LOADED__', json.dumps([THREAD]))
-                  .replace('__MODEL__', json.dumps(MODEL)))
+                  .replace('__MODEL__', json.dumps(MODEL))
+                  .replace('__CWD__', json.dumps(str(self.root))))
         self.proxy.write_text(script, encoding='utf-8')
         os.chmod(self.proxy, 0o700)
         self.behavior_path.write_text('{}', encoding='utf-8')

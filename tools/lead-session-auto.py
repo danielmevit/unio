@@ -218,9 +218,10 @@ def decide(context, facts, quiet_polls, ceiling):
       next substantive turn (clamped to the ceiling). The wake is
       latched: it survives routine active turns, turns missed between
       polls, apply deferrals, nonacknowledged native results and stale
-      pending choices, and retires ONLY after the native requested level
-      for the wake target is concretely acknowledged AND a subsequent
-      turn boundary is observed;
+      pending choices, and retires ONLY after the wake target is
+      concretely acknowledged through a FRESH matching idle native
+      reading AND a subsequent turn boundary is observed; a stale
+      acknowledged pair never arms or retires the latch;
     - a running substantive turn is never relabelled, and a routine
       active or unseen turn never queues or emits XHIGH on its own: mere
       activity only resets the quiet count;
@@ -246,14 +247,23 @@ def decide(context, facts, quiet_polls, ceiling):
     running = status == 'active' and (turn is None
                                       or turn['status'] == 'inProgress')
     if context['wake'] and not context['wake_ack'] \
+            and facts['status'] == 'idle' \
+            and facts['native_fresh'] == clamp_ceiling('xhigh', ceiling) \
             and facts['native_requested'] == clamp_ceiling('xhigh', ceiling) \
-            and facts['native_ack'] == 'acknowledged':
-        # Concrete native evidence only: the queued choice or the setter
-        # outcome alone (an unanswered RPC, an 'unavailable' rejection) is
-        # intent, never application. The acknowledged matching level arms
-        # the latch; retirement still waits for a subsequent observed
-        # turn boundary, never _settled alone ('unavailable' includes no
-        # native application).
+            and facts['native_ack'] == 'acknowledged' \
+            and context.get('wake_at', '') != '' \
+            and facts.get('native_ack_at', '') >= context.get('wake_at', ''):
+        # Concrete FRESH native evidence only: the latch arms from a
+        # fresh idle reading whose native requested level matches the
+        # wake target AND an acknowledgement confirmed applicable for
+        # THIS wake (the acknowledged receipt is not older than the
+        # latched wake - a stale persisted acknowledged pair, an active
+        # turn, a pending Low, unknown data or a failed reception never
+        # arm it). The queued choice or the setter outcome alone (an
+        # unanswered RPC, an 'unavailable' rejection, an empty transport
+        # ack) is intent, never application. Retirement still waits for
+        # a subsequent observed turn boundary, never _settled alone
+        # ('unavailable' includes no native application).
         context['wake_ack'] = True
 
     def adopt_boundary(turn_status):
@@ -264,11 +274,13 @@ def decide(context, facts, quiet_polls, ceiling):
         if context['wake'] and context['wake_ack']:
             context['wake'] = False
             context['wake_ack'] = False
+            context['wake_at'] = ''
 
     if facts['new_wake']:
         context['quiet'] = 0
         context['wake'] = True
         context['wake_ack'] = False   # a fresh receipt re-arms the latch
+        context['wake_at'] = _now()   # the acknowledgement must postdate it
         return xhigh('attempt_terminal_wake',
                      'exact registered native attempt(s) %s reached an '
                      'immutable terminal receipt; XHIGH is selected before '
@@ -337,9 +349,13 @@ AUTO_SUSPENDED = ('', 'owner', 'native', 'stop', 'journal_full')
 FEATURE_KEYS = frozenset(('state', 'stage', 'observed_at'))
 FEATURE_STATES = ('unknown', 'disabled', 'enabled')
 CONTEXT_KEYS = frozenset(('turn_id', 'turn_status', 'quiet', 'wake',
-                          'wake_ack', 'seen_receipts', 'obsolete', 'watched'))
-LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched', 'wake_ack'))
-PRE_WAKE_ACK_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('wake_ack',))
+                          'wake_ack', 'wake_at', 'seen_receipts',
+                          'obsolete', 'watched'))
+LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched', 'wake_ack',
+                                                'wake_at'))
+PRE_WAKE_ACK_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('wake_ack',
+                                                      'wake_at'))
+PRE_WAKE_AT_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('wake_at',))
 WATCHED_KEYS = frozenset(('task', 'worker', 'attempt_id', 'state', 'woken'))
 CONTEXT_STATUSES = ('', 'inProgress', 'completed', 'failed', 'interrupted')
 DECISION_KEYS = frozenset(('effort', 'signal', 'reason', 'at'))
@@ -432,12 +448,18 @@ def _validate_auto_record(doc):
         context['watched'] = []
     if isinstance(context, dict) and set(context) == PRE_WAKE_ACK_CONTEXT_KEYS:
         context['wake_ack'] = False
+    if isinstance(context, dict) and set(context) == PRE_WAKE_AT_CONTEXT_KEYS:
+        context['wake_at'] = ''
     if not isinstance(context, dict) or set(context) != CONTEXT_KEYS:
         refuse()
     if context['turn_status'] not in CONTEXT_STATUSES:
         refuse()
     try:
         _bounded_or_empty(context['turn_id'], cx.ID_BOUND, 'turn id')
+    except at.Refusal:
+        refuse()
+    try:
+        _bounded_or_empty(context['wake_at'], 32, 'wake timestamp')
     except at.Refusal:
         refuse()
     for key in ('quiet', 'obsolete'):
@@ -1643,8 +1665,8 @@ def probe_feature(conn, thread_id):
 
 def _fresh_context():
     return {'turn_id': '', 'turn_status': '', 'quiet': 0, 'wake': False,
-            'wake_ack': False, 'seen_receipts': [], 'obsolete': 0,
-            'watched': []}
+            'wake_ack': False, 'wake_at': '', 'seen_receipts': [],
+            'obsolete': 0, 'watched': []}
 
 
 def _fresh_auto_record(root, thread_id, ceiling, poll_interval, quiet_polls,
@@ -1828,6 +1850,17 @@ def _maybe_decide(record, facts):
     return decision
 
 
+def _auto_ack_blocked(attach_record):
+    """An unresolved ambiguous AUTOMATIC acknowledgement blocks every
+    future automatic settings write of ANY level until the explicit
+    owner resolution (`auto resume` / `attach auto`); the ambiguous
+    attempt keeps its receipt and is never silently completed."""
+    target = attach_record['effort']
+    return (target['source'] == 'auto'
+            and target['ack'] == 'uncertain'
+            and target['owner_acknowledged'] is None)
+
+
 def _settled(attach_record, effort):
     """A settled (requested, ack) pair is never re-sent (no extra calls).
 
@@ -1860,6 +1893,14 @@ def _apply_due(root, record, attach_record, status):
     if status == 'active':
         pending = attach_record['pending']
         return pending is None or pending['effort'] != effort
+    if _auto_ack_blocked(attach_record):
+        record['last_cycle_error'] = (
+            'the previous AUTOMATIC update of %s has an unresolved '
+            'ambiguous acknowledgement that the owner has not resolved: '
+            'no blind retry and no automatic settings write of ANY level '
+            'happens until unio lead-session auto resume'
+            % attach_record['effort']['requested'])
+        return False
     settled = _settled(attach_record, effort)
     if settled == 'blocked':
         record['last_cycle_error'] = (
@@ -1930,9 +1971,42 @@ def _apply_decision(root, record, attach_record, conn, thread_id, decision,
             'resolves it with unio lead-session auto resume'
             % dangling['attempt'])
         return 'skipped'
+    if _auto_ack_blocked(attach_record):
+        record['last_cycle_error'] = (
+            'the previous AUTOMATIC update of %s has an unresolved '
+            'ambiguous acknowledgement that the owner has not resolved: '
+            'no blind retry and no automatic settings write of ANY level '
+            'happens until unio lead-session auto resume'
+            % attach_record['effort']['requested'])
+        return 'skipped'
+    # Pre-write AUTO evidence: the exact requested thread identity read
+    # fresh and IDLE with a physically verified workspace cwd (samefile/
+    # canonical identity, find_root main-layout authority). A foreign,
+    # unresolved, symlink-escaped or nested unrelated Git cwd refuses
+    # with ZERO settings calls.
+    try:
+        reading = conn.read_loaded_thread(thread_id)
+    except (at.Refusal, at.ProviderRejected) as exc:
+        record['last_cycle_error'] = at._bounded_utf8(
+            'the fresh pre-write thread reading failed (%s); no automatic '
+            'settings call was made' % exc, 256)
+        return 'skipped'
+    if reading['status_type'] != 'idle':
+        record['last_cycle_error'] = (
+            'the thread is no longer idle at the automatic apply boundary '
+            '(status %s); the choice stays pending and the running turn is '
+            'never relabelled' % reading['status_type'])
+        return 'skipped'
+    prewrite_cwd = reading.get('cwd')
+    member_error = (at._cwd_membership(root, prewrite_cwd)
+                    if prewrite_cwd is not None
+                    else 'the fresh pre-write reading omitted the thread cwd')
+    if member_error is not None:
+        record['last_cycle_error'] = at._bounded_utf8(
+            member_error + '; no automatic settings call was made', 256)
+        return 'skipped'
     # Advertisement honesty, exactly like the 0.5.33 phase path: no level
     # substitution; the thread's own model must advertise the level.
-    reading = conn.read_loaded_thread(thread_id)
     model = reading['model']
     if not isinstance(model, str) or not model:
         record['last_cycle_error'] = ('the thread does not expose its '
@@ -1946,7 +2020,8 @@ def _apply_decision(root, record, attach_record, conn, thread_id, decision,
             '(advertised: %s)' % (effort, ', '.join(advertised)))
         return 'skipped'
     ack, _code = at._apply_effort(root, conn, attach_record, thread_id,
-                                  effort, 'auto', reason)
+                                  effort, 'auto', reason,
+                                  prewrite_cwd=prewrite_cwd)
     at._observe_record_after_apply(conn, attach_record, thread_id)
     with at._record_guard(root):
         at._save_record(root, attach_record)
@@ -2044,12 +2119,11 @@ def observe_cycle(root, record):
                 'observation stays uncertain')
         read_cwd = reading.get('cwd')
         if read_cwd is not None:
-            expected_ws = str(root)
-            expected_ws_resolved = str(Path(root).resolve())
-            if read_cwd not in (expected_ws, expected_ws_resolved, record.get('workspace')):
-                record['last_cycle_error'] = (
-                    'thread workspace %s does not match expected %s; '
-                    'skipping mutation' % (read_cwd, root))
+            member_error = at._cwd_membership(root, read_cwd)
+            if member_error is not None:
+                record['last_cycle_error'] = at._bounded_utf8(
+                    member_error + '; skipping every automatic mutation',
+                    256)
                 return record
         if record['feature']['state'] == 'unknown':
             feature = probe_feature(conn, thread_id)
@@ -2105,6 +2179,8 @@ def observe_cycle(root, record):
                                if attach_record['pending'] else None),
             'native_requested': attach_record['effort']['requested'],
             'native_ack': attach_record['effort']['ack'],
+            'native_fresh': fresh,
+            'native_ack_at': attach_record['effort']['updated_at'],
         }
         _maybe_decide(record, facts)
         if new_wake:

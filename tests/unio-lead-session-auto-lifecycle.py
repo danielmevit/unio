@@ -74,6 +74,7 @@ STATE_PATH = Path(__STATE__)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 LOADED_DEFAULT = __LOADED__
 MODEL = __MODEL__
+CWD_DEFAULT = __CWD__
 IDLE_DEADLINE = 120.0
 
 
@@ -256,12 +257,16 @@ def main():
             effort = behavior().get('read_effort')
             if effort is None:
                 effort = state.get('efforts', {}).get(thread_id, 'medium')
-            reply({'id': request_id, 'result': {'thread': {
+            read_cwd = behavior().get('read_cwd', CWD_DEFAULT)
+            thread_doc = {
                 'id': thread_id,
                 'status': {'type': behavior().get('read_status', 'idle')},
                 'reasoningEffort': effort,
                 'model': behavior().get('read_model', MODEL),
-                'turns': []}}})
+                'turns': []}
+            if read_cwd is not None:
+                thread_doc['cwd'] = read_cwd
+            reply({'id': request_id, 'result': {'thread': thread_doc}})
         elif method == 'thread/turns/list':
             pause_file = behavior().get('pause_file')
             entered_file = behavior().get('entered_file')
@@ -350,9 +355,17 @@ def call(argv):
 
 
 def wait_until(pred, timeout=20.0, step=0.05, what='condition'):
+    """Bounded wait; tolerant of a pre-observer state file being
+    absent (a None document raises on dereference: a 'not yet'
+    verdict, never a failure and never a relaxed assertion).
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if pred():
+        try:
+            done = pred()
+        except (TypeError, AttributeError, KeyError):
+            done = False
+        if done:
             return
         time.sleep(step)
     raise AssertionError('timed out waiting for ' + what)
@@ -391,7 +404,8 @@ class Workspace:
                   .replace('__BEHAVIOR__', json.dumps(str(self.behavior_path)))
                   .replace('__STATE__', json.dumps(str(self.state_path)))
                   .replace('__LOADED__', json.dumps([THREAD]))
-                  .replace('__MODEL__', json.dumps(MODEL)))
+                  .replace('__MODEL__', json.dumps(MODEL))
+                  .replace('__CWD__', json.dumps(str(self.root))))
         self.binary.write_text(script, encoding='utf-8')
         os.chmod(self.binary, 0o700)
         self.behavior_path.write_text('{}', encoding='utf-8')

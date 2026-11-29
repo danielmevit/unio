@@ -1566,7 +1566,65 @@ def _observe(record, reading):
                        'updated_at': _now()}
 
 
-def _apply_effort(root, conn, record, thread_id, effort, source, reason):
+def _same_identity(path_a, path_b):
+    """Filesystem identity (samefile); False when either path is
+    unresolvable - a case alias on a Windows drive mount and a symlinked
+    path are judged by their physical target, never by spelling."""
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+WS_CWD_WALK_BOUND = 64
+
+
+def _cwd_membership(root, cwd):
+    """Physical workspace-membership verdict for a daemon thread cwd.
+
+    Returns None when the cwd is a verified physical member of the
+    coordination root - the root itself, a plain non-Git directory inside
+    it, a direct-child main clone (any name) or a direct child of ``wt/`` -
+    exactly the ``find_root`` main-layout authority. The check is
+    filesystem identity based (samefile/canonical paths), so a case
+    alias on the drive mount or a symlinked spelling of a valid workspace
+    path is accepted by its physical target, while a foreign path, an
+    unresolvable path, a symlink escape outside the workspace and a
+    nested unrelated Git repository are rejected before any AUTO write.
+    Any other layout returns a bounded refusal reason instead.
+    """
+    if not isinstance(cwd, str) or not cwd:
+        return 'thread cwd is absent or invalid'
+    root_real = os.path.realpath(str(root))
+    cur = os.path.realpath(cwd)
+    if not os.path.isdir(cur):
+        return ('thread cwd %s does not resolve to an existing directory '
+                '(unresolved or symlink-escaped)' % cwd)
+    boundary = None
+    for _ in range(WS_CWD_WALK_BOUND):
+        if _same_identity(cur, root_real):
+            if boundary is not None:
+                owner = os.path.dirname(boundary)
+                if not (_same_identity(owner, root_real)
+                        or _same_identity(owner,
+                                          os.path.join(root_real, 'wt'))):
+                    return ('thread cwd %s sits inside the unrelated Git '
+                            'repository %s; only direct-child main clones '
+                            'and wt/ worktrees of this workspace are '
+                            'controlled' % (cwd, boundary))
+            return None
+        if boundary is None and os.path.exists(os.path.join(cur, '.git')):
+            boundary = cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return ('thread cwd %s is not physically inside this '
+                    'workspace %s' % (cwd, root_real))
+        cur = parent
+    return 'thread cwd membership is unresolved (path depth bound exceeded)'
+
+
+def _apply_effort(root, conn, record, thread_id, effort, source, reason,
+                  prewrite_cwd=None):
     """One bounded thread/settings/update with a durable attempt receipt.
 
     The journal is first VERIFIED to have durable room for BOTH receipt
@@ -1584,6 +1642,14 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
     with its outcome Unknown — never as 'no settings call was made';
     the dangling intent then blocks further updates until the owner
     resolves it explicitly, so no invented completion ever happens.
+    An AUTOMATIC write additionally requires verified pre-write native
+    evidence (the caller's fresh reading: the exact requested thread
+    identity read idle with a physically verified workspace cwd) and
+    re-verifies the exact same resolved cwd plus a fresh idle status on
+    the typed post-setter readback; an unverifiable readback is durable
+    uncertainty, never success. The wire acknowledgement alone (an
+    empty settings result) is transport only and never application
+    evidence.
     """
     dangling = _journal_dangling(root, thread_id)
     if dangling is not None:
@@ -1595,6 +1661,20 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
                       'before any further update'
                       % (dangling['attempt'], dangling['requested'],
                          dangling['at']))
+    if source == 'auto':
+        # Pre-write AUTO evidence: a fresh idle reading of the exact
+        # requested thread, physically inside this workspace. A missing
+        # reading or an unverified cwd refuses with ZERO settings calls;
+        # explicit manual legacy handling for truly absent fields stays
+        # limited to the non-automatic sources.
+        if prewrite_cwd is None:
+            raise Refusal('an automatic settings write requires the fresh '
+                          'pre-write thread reading; refusing with zero '
+                          'settings calls')
+        member_error = _cwd_membership(root, prewrite_cwd)
+        if member_error is not None:
+            raise Refusal(member_error + '; refusing the automatic '
+                          'settings write with zero calls')
     attempt = _journal_next_attempt(root, thread_id)
     intent = {'v': JOURNAL_VERSION, 'kind': 'intent', 'attempt': attempt,
               'at': _now(), 'thread_id': thread_id, 'source': source,
@@ -1623,25 +1703,40 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
             status_type = reading.get('status_type')
             read_effort = reading.get('reasoning_effort')
             read_cwd = reading.get('cwd')
-            expected_ws = str(root)
-            expected_ws_resolved = str(Path(root).resolve())
-
             if status_type != 'idle':
                 ack, code, error = 'uncertain', 6, (
                     'readback thread status is %s (expected idle)' % status_type)
-            elif read_cwd is not None and read_cwd not in (expected_ws, expected_ws_resolved, record.get('workspace')):
-                ack, code, error = 'uncertain', 6, (
-                    'readback thread workspace %s does not match expected %s'
-                    % (read_cwd, expected_ws))
-            elif read_effort is None:
-                ack, code, error = 'uncertain', 6, (
-                    'readback native reasoning effort omitted or null')
-            elif read_effort != effort:
-                ack, code, error = 'uncertain', 6, (
-                    'readback native effort %s does not match requested %s'
-                    % (read_effort, effort))
             else:
-                ack, code, error = 'acknowledged', 0, None
+                member_error = None
+                if source == 'auto':
+                    # The exact same resolved workspace cwd is verified
+                    # after the setter too; an absent field is not
+                    # legacy-compatible for an automatic write because
+                    # it cannot be verified at all.
+                    member_error = (_cwd_membership(root, read_cwd)
+                                    if read_cwd is not None
+                                    else 'the readback omitted the '
+                                         'thread cwd')
+                    if member_error is None \
+                            and not _same_identity(read_cwd, prewrite_cwd):
+                        member_error = (
+                            'the readback thread cwd %s is not the exact '
+                            'same resolved pre-write workspace path'
+                            % read_cwd)
+                elif read_cwd is not None:
+                    member_error = _cwd_membership(root, read_cwd)
+                if member_error is not None:
+                    ack, code, error = 'uncertain', 6, ('readback '
+                                                         + member_error)
+                elif read_effort is None:
+                    ack, code, error = 'uncertain', 6, (
+                        'readback native reasoning effort omitted or null')
+                elif read_effort != effort:
+                    ack, code, error = 'uncertain', 6, (
+                        'readback native effort %s does not match requested %s'
+                        % (read_effort, effort))
+                else:
+                    ack, code, error = 'acknowledged', 0, None
 
     error = _bounded_utf8(error, JOURNAL_ERROR_BOUND)
     _apply_effort.last_error = error
