@@ -34423,6 +34423,24 @@ def _apply_decision(root, record, attach_record, conn, thread_id, decision,
                                   effort, 'auto', reason,
                                   prewrite_cwd=prewrite_cwd)
     at._observe_record_after_apply(conn, attach_record, thread_id)
+    if ack == 'acknowledged' \
+            and decision['signal'] == 'attempt_terminal_wake' \
+            and record['context']['wake'] is True \
+            and attach_record['native']['effort'] == effort:
+        try:
+            latest = conn.read_latest_turn(thread_id)
+        except at.Refusal:
+            latest = None
+        if isinstance(latest, dict):
+            turn_id = latest.get('id')
+            turn_status = latest.get('status')
+            if type(turn_id) is str and turn_id \
+                    and type(turn_status) is str \
+                    and turn_status in TERMINAL_TURN_STATUSES:
+                record['context']['turn_id'] = turn_id
+                record['context']['turn_status'] = turn_status
+                record['context']['quiet'] = 0
+                record['context']['wake_ack'] = True
     with at._record_guard(root):
         at._save_record(root, attach_record)
     record['last_apply_at'] = _now()
