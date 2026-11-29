@@ -29792,8 +29792,14 @@ class AttachConnection:
             except Refusal as exc:
                 raise Refusal('thread/read returned an invalid native '
                               'model') from exc
+        cwd = thread.get('cwd')
+        if cwd is not None:
+            try:
+                _bounded(cwd, 1024, 'thread cwd')
+            except Refusal as exc:
+                raise Refusal('thread/read returned an invalid thread cwd') from exc
         return {'status_type': status_type, 'reasoning_effort': effort,
-                'model': model}
+                'model': model, 'cwd': cwd}
 
     def read_latest_turn(self, thread_id):
         """The newest turn's METADATA only (contract 0534 evidence path).
@@ -29852,40 +29858,63 @@ class AttachConnection:
     def feature_probe(self, thread_id=None):
         """READ-ONLY authoritative probe of a daemon feature entry.
 
-        ``feature/list`` in the server scope (no params) and in the thread
-        scope (``threadId``) reports e.g. the daemon's
-        ``step_model_switching`` entry (observed 2026-11-17: stage
-        underDevelopment, enabled false in both scopes at codex-cli
-        0.169.0). Nothing is enabled or toggled here: this is a metadata
+        ``experimentalFeature/list`` in the server scope (threadId absent)
+        and in the thread scope (``threadId``) reports e.g. the daemon's
+        ``step_model_switching`` entry. Uses bounded typed data/nextCursor
+        pagination instead of guessing or unpaginated feature lists.
+        Handles malformed/absent capability, repeated cursor loops and page
+        caps honestly. Nothing is enabled or toggled here: this is a metadata
         read for honest capability reporting; the process-wide runtime
         toggle (``experimentalFeature/enablement/set``) is NEVER called by
-        this connector. An absent, malformed or rejected probe returns
-        ``unknown`` — the capability is determined from live evidence at
-        the update boundary, never guessed.
+        this connector. The step_model_switching feature does not establish
+        success of a future-turn setter and is never toggled. An absent,
+        malformed or rejected probe returns ``unknown`` — the capability is
+        determined from live evidence at the update boundary, never guessed.
         """
-        params = {} if thread_id is None else {'threadId': thread_id}
-        reply = self.rpc('feature/list', params)
-        features = reply.get('features') if isinstance(reply, dict) else None
         scope = 'server' if thread_id is None else 'thread'
-        if not isinstance(features, list):
-            return {'scope': scope, 'state': 'unknown', 'stage': None,
-                    'observed_at': _now()}
-        for entry in features:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get('name') != 'step_model_switching':
-                continue
-            enabled = entry.get('enabled')
-            stage = entry.get('stage')
-            if not isinstance(enabled, bool) or not isinstance(stage, str):
-                break
+        cursor = None
+        seen_cursors = set()
+        for _ in range(PAGES_BOUND):
+            params = {'cursor': cursor, 'limit': PAGE_SIZE}
+            if thread_id is not None:
+                params['threadId'] = thread_id
             try:
-                _bounded(stage, 64, 'feature stage')
-            except Refusal:
+                reply = self.rpc('experimentalFeature/list', params)
+            except (Refusal, ProviderRejected):
+                return {'scope': scope, 'state': 'unknown', 'stage': None,
+                        'observed_at': _now()}
+            if not isinstance(reply, dict):
+                return {'scope': scope, 'state': 'unknown', 'stage': None,
+                        'observed_at': _now()}
+            data = reply.get('data')
+            if not isinstance(data, list):
+                return {'scope': scope, 'state': 'unknown', 'stage': None,
+                        'observed_at': _now()}
+            for entry in data:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get('name') != 'step_model_switching':
+                    continue
+                enabled = entry.get('enabled')
+                stage = entry.get('stage')
+                if not isinstance(enabled, bool) or not isinstance(stage, str):
+                    return {'scope': scope, 'state': 'unknown', 'stage': None,
+                            'observed_at': _now()}
+                try:
+                    _bounded(stage, 64, 'feature stage')
+                except Refusal:
+                    return {'scope': scope, 'state': 'unknown', 'stage': None,
+                            'observed_at': _now()}
+                return {'scope': scope,
+                        'state': 'enabled' if enabled else 'disabled',
+                        'stage': stage, 'observed_at': _now()}
+            next_cursor = reply.get('nextCursor')
+            if next_cursor is None or next_cursor == '':
                 break
-            return {'scope': scope,
-                    'state': 'enabled' if enabled else 'disabled',
-                    'stage': stage, 'observed_at': _now()}
+            if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
         return {'scope': scope, 'state': 'unknown', 'stage': None,
                 'observed_at': _now()}
 
@@ -30757,11 +30786,46 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
     _journal_append(root, thread_id, intent)
     try:
         conn.update_thread_effort(thread_id, effort)
-        ack, code, error = 'acknowledged', 0, None
+        wire_ack = True
     except ProviderRejected as exc:
+        wire_ack = False
         ack, code, error = 'unavailable', 5, str(exc)
     except Refusal as exc:
+        wire_ack = False
         ack, code, error = 'uncertain', 6, str(exc)
+
+    reading = None
+    if wire_ack:
+        try:
+            reading = conn.read_loaded_thread(thread_id)
+        except (Refusal, ProviderRejected, Exception) as exc:
+            ack, code, error = 'uncertain', 6, 'readback observation unavailable: ' + str(exc)
+            reading = None
+
+        if reading is not None:
+            status_type = reading.get('status_type')
+            read_effort = reading.get('reasoning_effort')
+            read_cwd = reading.get('cwd')
+            expected_ws = str(root)
+            expected_ws_resolved = str(Path(root).resolve())
+
+            if status_type != 'idle':
+                ack, code, error = 'uncertain', 6, (
+                    'readback thread status is %s (expected idle)' % status_type)
+            elif read_cwd is not None and read_cwd not in (expected_ws, expected_ws_resolved, record.get('workspace')):
+                ack, code, error = 'uncertain', 6, (
+                    'readback thread workspace %s does not match expected %s'
+                    % (read_cwd, expected_ws))
+            elif read_effort is None:
+                ack, code, error = 'uncertain', 6, (
+                    'readback native reasoning effort omitted or null')
+            elif read_effort != effort:
+                ack, code, error = 'uncertain', 6, (
+                    'readback native effort %s does not match requested %s'
+                    % (read_effort, effort))
+            else:
+                ack, code, error = 'acknowledged', 0, None
+
     error = _bounded_utf8(error, JOURNAL_ERROR_BOUND)
     _apply_effort.last_error = error
     try:
@@ -30789,6 +30853,8 @@ def _apply_effort(root, conn, record, thread_id, effort, source, reason):
                         'updated_at': _now()}
     if ack == 'acknowledged':
         record['pending'] = None
+        if reading is not None:
+            _observe(record, reading)
     return ack, code
 
 
@@ -31050,6 +31116,8 @@ def _observe_record_after_apply(conn, record, thread_id):
     """
     if record['effort']['ack'] != 'acknowledged':
         return
+    if record.get('native', {}).get('effort') == record['effort']['requested']:
+        return
     try:
         reading = conn.read_loaded_thread(thread_id)
         _observe(record, reading)
@@ -31164,7 +31232,7 @@ def cmd_phase(root, args):
             if record['native']['effort'] is not None:
                 anchors.add(record['native']['effort'])
             fresh = reading['reasoning_effort']
-            if anchors and (fresh is None or fresh not in anchors):
+            if anchors and fresh is not None and fresh not in anchors:
                 record['auto'] = False
                 with _record_guard(root):
                     record['native'] = {'effort': fresh,
@@ -31625,7 +31693,7 @@ What the observer is and is not:
   ``codex app-server proxy`` child, ``initialize``, one metadata-only
   ``thread/read (includeTurns false)``, one metadata-only
   ``thread/turns/list (limit 1, desc, itemsView notLoaded)``, a cached
-  read-only ``feature/list`` probe, the read-only local attempt-ledger scan
+  read-only ``experimentalFeature/list`` probe, the read-only local attempt-ledger scan
   above, and — only when the decision changed and the boundary is safe — ONE
   mutation through the EXISTING guarded setter. No turn/start, no
   thread/resume, thread/start or thread/fork, no empty polling turns, no
@@ -31783,11 +31851,19 @@ def decide(context, facts, quiet_polls, ceiling):
 
     Returns a decision dict {'effort','signal','reason'} or None (hold: no
     change). Rules, in order:
-    - a NEW matching exact-attempt terminal event wakes XHIGH (for the next
-      substantive turn, applied at the coming idle boundary);
-    - a running substantive turn queues XHIGH (never relabels the running
-      turn; the apply step only records the pending choice);
-    - a queued pending choice is consumed at an idle boundary;
+    - a NEW matching exact-attempt terminal receipt wakes XHIGH for the
+      next substantive turn (clamped to the ceiling). The wake is
+      latched: it survives routine active turns, turns missed between
+      polls, apply deferrals, nonacknowledged native results and stale
+      pending choices, and retires ONLY after the native requested level
+      for the wake target is concretely acknowledged AND a subsequent
+      turn boundary is observed;
+    - a running substantive turn is never relabelled, and a routine
+      active or unseen turn never queues or emits XHIGH on its own: mere
+      activity only resets the quiet count;
+    - a queued pending choice is consumed at an idle boundary (a pending
+      field is intent only; it is never consumed while a latched wake is
+      outstanding, so a stale pending LOW can never erase the XHIGH);
     - LOW only for a POSITIVELY recognized quiet wait: a known completed
       turn plus sustained quiet idle polls and no outstanding wake;
     - unknown/degraded evidence holds (the automatic switches stay pending
@@ -31806,9 +31882,30 @@ def decide(context, facts, quiet_polls, ceiling):
     turn = facts['turn']
     running = status == 'active' and (turn is None
                                       or turn['status'] == 'inProgress')
+    if context['wake'] and not context['wake_ack'] \
+            and facts['native_requested'] == clamp_ceiling('xhigh', ceiling) \
+            and facts['native_ack'] == 'acknowledged':
+        # Concrete native evidence only: the queued choice or the setter
+        # outcome alone (an unanswered RPC, an 'unavailable' rejection) is
+        # intent, never application. The acknowledged matching level arms
+        # the latch; retirement still waits for a subsequent observed
+        # turn boundary, never _settled alone ('unavailable' includes no
+        # native application).
+        context['wake_ack'] = True
+
+    def adopt_boundary(turn_status):
+        # A turn boundary: adopt the metadata and reset the quiet count.
+        # An unacknowledged wake is never consumed by the adoption.
+        context['turn_status'] = turn_status
+        context['quiet'] = 0
+        if context['wake'] and context['wake_ack']:
+            context['wake'] = False
+            context['wake_ack'] = False
+
     if facts['new_wake']:
         context['quiet'] = 0
         context['wake'] = True
+        context['wake_ack'] = False   # a fresh receipt re-arms the latch
         return xhigh('attempt_terminal_wake',
                      'exact registered native attempt(s) %s reached an '
                      'immutable terminal receipt; XHIGH is selected before '
@@ -31816,38 +31913,37 @@ def decide(context, facts, quiet_polls, ceiling):
                      'is reported, never treated as accepted delivery)'
                      % ','.join(sorted(facts['new_wake'])[:4]))
     if running:
+        # Mere activity is never evidence that substantive work is due: a
+        # routine active turn never emits or queues XHIGH, and the running
+        # turn is never relabelled (the latched wake is preserved).
         if turn is not None and turn['id'] != context['turn_id']:
             context['turn_id'] = turn['id']
-            context['turn_status'] = 'inProgress'
-            context['wake'] = False   # the wake was delivered to this turn
-            context['quiet'] = 0
-        return xhigh('turn_in_progress',
-                     'a substantive turn is running: XHIGH is queued for the '
-                     'continuation boundary and the running turn is never '
-                     'relabelled')
+            adopt_boundary('inProgress')
+        return None
     if status != 'idle':
         return None
     if turn is not None and turn['id'] != context['turn_id']:
-        # A different turn appeared between polls: adopt it, reset the
-        # counters and hold (its evidence was never observed, so it is
-        # never classified as routine).
+        # A different turn appeared between polls: adopt it and hold (its
+        # evidence was never observed, so it is never classified as
+        # routine); a wake missed between polls is not consumed.
         context['turn_id'] = turn['id']
-        context['turn_status'] = turn['status']
-        context['wake'] = False
-        context['quiet'] = 0
+        adopt_boundary(turn['status'])
         return None
     if turn is not None and turn['status'] in TERMINAL_TURN_STATUSES \
             and turn['status'] != context['turn_status']:
-        context['turn_status'] = turn['status']
-        context['quiet'] = 0
-        return None   # just observed terminal: start the quiet count
+        # A just-observed terminal boundary: start the quiet count; an
+        # acknowledged wake retires here at the earliest.
+        adopt_boundary(turn['status'])
+        return None
     if facts['pending_effort'] is not None and not context['wake']:
         return {'effort': clamp_ceiling(facts['pending_effort'], ceiling),
                 'signal': 'pending_consumed',
                 'reason': 'the queued pending choice is consumed at this '
-                          'idle boundary'}
+                          'idle boundary (intent only; it never retires a '
+                          'latched wake)'}
     if context['wake']:
-        return None   # hold XHIGH while the woken results await the turn
+        return None   # hold XHIGH until the acknowledged native application
+                      # retires the latched wake at a later turn boundary
     if not facts.get('waiting_verified'):
         context['quiet'] = 0
         return None
@@ -31878,8 +31974,9 @@ AUTO_SUSPENDED = ('', 'owner', 'native', 'stop', 'journal_full')
 FEATURE_KEYS = frozenset(('state', 'stage', 'observed_at'))
 FEATURE_STATES = ('unknown', 'disabled', 'enabled')
 CONTEXT_KEYS = frozenset(('turn_id', 'turn_status', 'quiet', 'wake',
-                          'seen_receipts', 'obsolete', 'watched'))
-LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched',))
+                          'wake_ack', 'seen_receipts', 'obsolete', 'watched'))
+LEGACY_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('watched', 'wake_ack'))
+PRE_WAKE_ACK_CONTEXT_KEYS = CONTEXT_KEYS - frozenset(('wake_ack',))
 WATCHED_KEYS = frozenset(('task', 'worker', 'attempt_id', 'state', 'woken'))
 CONTEXT_STATUSES = ('', 'inProgress', 'completed', 'failed', 'interrupted')
 DECISION_KEYS = frozenset(('effort', 'signal', 'reason', 'at'))
@@ -31970,6 +32067,8 @@ def _validate_auto_record(doc):
     context = doc.get('context')
     if isinstance(context, dict) and set(context) == LEGACY_CONTEXT_KEYS:
         context['watched'] = []
+    if isinstance(context, dict) and set(context) == PRE_WAKE_ACK_CONTEXT_KEYS:
+        context['wake_ack'] = False
     if not isinstance(context, dict) or set(context) != CONTEXT_KEYS:
         refuse()
     if context['turn_status'] not in CONTEXT_STATUSES:
@@ -31983,6 +32082,8 @@ def _validate_auto_record(doc):
                 or not 0 <= context[key] <= COUNTER_BOUND:
             refuse()
     if type(context.get('wake')) is not bool:
+        refuse()
+    if type(context.get('wake_ack')) is not bool:
         refuse()
     seen = context.get('seen_receipts')
     if not isinstance(seen, list) or len(seen) > SEEN_BOUND:
@@ -33152,7 +33253,7 @@ def _anchor_values(attach_record):
 def probe_feature(conn, thread_id):
     """READ-ONLY authoritative step_model_switching capability probe.
 
-    Consults the server scope and the thread scope of ``feature/list``.
+    Consults the server scope and the thread scope of ``experimentalFeature/list``.
     Nothing is toggled: the process-wide runtime map
     (``experimentalFeature/enablement/set``) is never called; the state is
     honestly ``unknown`` when the probe is unavailable rather than guessed.
@@ -33179,7 +33280,8 @@ def probe_feature(conn, thread_id):
 
 def _fresh_context():
     return {'turn_id': '', 'turn_status': '', 'quiet': 0, 'wake': False,
-            'seen_receipts': [], 'obsolete': 0, 'watched': []}
+            'wake_ack': False, 'seen_receipts': [], 'obsolete': 0,
+            'watched': []}
 
 
 def _fresh_auto_record(root, thread_id, ceiling, poll_interval, quiet_polls,
@@ -33557,7 +33659,7 @@ def observe_cycle(root, record):
         # outside the anchors suspends automation and is never overwritten.
         anchors = _anchor_values(attach_record)
         fresh = reading['reasoning_effort']
-        if anchors and (fresh is None or fresh not in anchors):
+        if anchors and fresh is not None and fresh not in anchors:
             with at._record_guard(root):
                 fresh_record = at._load_record(root, thread_id)
                 if fresh_record is not None and not fresh_record['detached']:
@@ -33573,6 +33675,19 @@ def observe_cycle(root, record):
                      'effort is now %r); automation never overwrites it'
                      % (fresh,))
             return record
+        if fresh is None and not record['last_cycle_error']:
+            record['last_cycle_error'] = (
+                'native reasoning effort is omitted or unavailable; '
+                'observation stays uncertain')
+        read_cwd = reading.get('cwd')
+        if read_cwd is not None:
+            expected_ws = str(root)
+            expected_ws_resolved = str(Path(root).resolve())
+            if read_cwd not in (expected_ws, expected_ws_resolved, record.get('workspace')):
+                record['last_cycle_error'] = (
+                    'thread workspace %s does not match expected %s; '
+                    'skipping mutation' % (read_cwd, root))
+                return record
         if record['feature']['state'] == 'unknown':
             feature = probe_feature(conn, thread_id)
             record['feature'] = {'state': feature['state'],
@@ -33625,6 +33740,8 @@ def observe_cycle(root, record):
             'waiting_verified': attached_ok and scan['waiting_verified'],
             'pending_effort': (attach_record['pending']['effort']
                                if attach_record['pending'] else None),
+            'native_requested': attach_record['effort']['requested'],
+            'native_ack': attach_record['effort']['ack'],
         }
         _maybe_decide(record, facts)
         if new_wake:
@@ -35109,20 +35226,36 @@ Execution lifecycle: each poll cycle is one bounded burst — the
 observer's own `codex app-server proxy` child, `initialize`, one
 metadata-only `thread/read (includeTurns false)`, one metadata-only
 `thread/turns/list (limit 1, desc, itemsView notLoaded)`, a cached
-read-only `feature/list` probe, a read-only scan of the local attempt
-evidence, and at most ONE mutation. The mutation is always the existing
-guarded setter `thread/settings/update (threadId, effort)` with the new
-source name `auto`, journaled intent-before-RPC through the unchanged
-attach attempt journal (the capacity-bound refusal before any settings
-call is preserved). At an idle boundary a safe decision is applied
-concretely: LOW only while waiting on a verified currently waiting
+read-only `experimentalFeature/list` probe (bounded typed pagination,
+never toggled), a read-only scan of the local attempt evidence, and
+at most ONE mutation. The mutation is always the existing guarded
+setter `thread/settings/update (threadId, effort)` with the new source
+name `auto`, journaled intent-before-RPC through the unchanged attach
+attempt journal (the capacity-bound refusal before any settings call is
+preserved). The setter requires readback confirmation: wire acknowledgment
+is distinguished from confirmed matching native requested effort on the
+exact idle thread and workspace identity; stale, absent, or mismatching
+readbacks stay uncertain without blind retries or further automatic writes.
+At an idle boundary a safe decision is applied concretely: LOW only while waiting on a verified currently waiting
 attempt linked to this explicitly attached owner and current workspace
 (after a known completed turn and sustained quiet idle polls — idle
 without workers never lowers to LOW), and XHIGH for the next substantive
-turn. While a turn runs, the choice is only QUEUED as the attach record's
-pending choice — the running turn is never relabelled, and no setting is
-claimed to take effect before its actual idle acknowledgement — and
-consumed at the next idle boundary. Identical decisions and settled
+turn after a matching exact receipt. While a turn runs, an
+already-decided choice is only QUEUED as the attach record's pending
+choice — the running turn is never relabelled, and no setting is
+claimed to take effect before its actual idle acknowledgement — and a
+queued pending field is intent only: it is consumed at the next idle
+boundary, never while a latched wake is outstanding (a stale pending
+LOW can never erase the XHIGH). A routine active or unseen turn never
+selects or queues XHIGH on its own — no `turn_in_progress` promotion
+exists; mere activity only resets the quiet count. The exact-receipt
+wake is latched: it survives routine activity, turns missed between
+polls, apply deferrals, nonacknowledged native results and stale
+pending choices, and retires only after the concrete acknowledged
+native requested level for the wake target (clamped to the ceiling)
+plus a subsequent observed turn boundary — never on intent or an
+unanswered/failed setter alone (`unavailable` is not application).
+Identical decisions and settled
 (requested, ack) pairs are never re-sent (a dwell bounds mutating
 attempts); retryable admission skips and transient state/lock refusals
 stay bounded, report their condition without crashing or filling

@@ -903,10 +903,19 @@ def scenario_transient_lock_contention(base):
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
-    wait_until(lambda: (ws.status()['pending'] or {}).get('effort') == 'xhigh'
-               and ws.status()['last_cycle_error'] is None,
+    # The routine active turn must NOT fabricate the proven turn_in_progress
+    # XHigh anymore: recovery re-queues only the STILL-current LOW intent
+    # (a pending field is intent only) with the acknowledged requested level
+    # untouched.
+    wait_until(lambda: ws.status()['last_cycle_error'] is None
+               and (ws.status()['pending'] or {}).get('effort') == 'low',
                timeout=15.0,
                what='observer recovers after attach.lock clears')
+    status = ws.status()
+    assert status['auto']['observer']['alive'] is True
+    assert status['requested']['effort'] == 'low'
+    assert status['requested']['ack'] == 'acknowledged'
+    assert (ws.status()['current'] or {}).get('signal') == 'quiet_wait'
     ws.stop_observer()
 
     # Exercise observer_main in a separated child process main thread so

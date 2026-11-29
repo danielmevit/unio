@@ -637,10 +637,22 @@ At an idle boundary a safe decision is applied concretely: LOW only while waitin
 attempt linked to this explicitly attached owner and current workspace
 (after a known completed turn and sustained quiet idle polls — idle
 without workers never lowers to LOW), and XHIGH for the next substantive
-turn. While a turn runs, the choice is only QUEUED as the attach record's
-pending choice — the running turn is never relabelled, and no setting is
-claimed to take effect before its actual idle acknowledgement — and
-consumed at the next idle boundary. Identical decisions and settled
+turn after a matching exact receipt. While a turn runs, an
+already-decided choice is only QUEUED as the attach record's pending
+choice — the running turn is never relabelled, and no setting is
+claimed to take effect before its actual idle acknowledgement — and a
+queued pending field is intent only: it is consumed at the next idle
+boundary, never while a latched wake is outstanding (a stale pending
+LOW can never erase the XHIGH). A routine active or unseen turn never
+selects or queues XHIGH on its own — no `turn_in_progress` promotion
+exists; mere activity only resets the quiet count. The exact-receipt
+wake is latched: it survives routine activity, turns missed between
+polls, apply deferrals, nonacknowledged native results and stale
+pending choices, and retires only after the concrete acknowledged
+native requested level for the wake target (clamped to the ceiling)
+plus a subsequent observed turn boundary — never on intent or an
+unanswered/failed setter alone (`unavailable` is not application).
+Identical decisions and settled
 (requested, ack) pairs are never re-sent (a dwell bounds mutating
 attempts); retryable admission skips and transient state/lock refusals
 stay bounded, report their condition without crashing or filling

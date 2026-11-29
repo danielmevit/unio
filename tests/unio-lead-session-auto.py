@@ -549,6 +549,19 @@ class Workspace:
         proc.wait(timeout=5)
         return pid, start, sid
 
+    def inject_pending(self, effort):
+        """Queue a stale pending choice in the attach record (the guarded
+        record store is the production writer; a queued field is intent
+        only and must never erase an outstanding latched wake)."""
+        root = Path(self.root)
+        with at._record_guard(root):
+            fresh = at._load_record(root, THREAD)
+            assert fresh is not None
+            fresh['pending'] = {'effort': effort, 'reason': 'auto: quiet_wait',
+                                'updated_at': fresh['effort'].get('updated_at')
+                                or fresh['created_at']}
+            at._save_record(root, fresh)
+
     def write_receipt(self, task, worker, attempt_id, state='succeeded',
                       exit_code=0):
         directory = (self.root / 'coord' / 'results' / worker
@@ -960,13 +973,13 @@ def scenario_wake(base):
         assert ws.efforts() == ['low', 'xhigh']
         wait_until(settled_efforts(ws, ['low', 'xhigh', 'low']),
                    what='LOW again after the quiet wait')
-        wait_until(lambda: len(ws.auto_record()['history']) >= 4
+        wait_until(lambda: len(ws.auto_record()['history']) >= 3
                    and ws.auto_record()['history'][-1]['signal'] == 'quiet_wait',
                    what='final quiet_wait history persisted')
         record = ws.auto_record()
         assert record['history'][-1]['signal'] == 'quiet_wait'
         assert [h['effort'] for h in record['history']] == \
-            ['low', 'xhigh', 'xhigh', 'low']
+            ['low', 'xhigh', 'low']
         assert_forbidden_absent(ws)
         assert_same_thread(ws)
         print('  ok    same thread retained across the whole lifecycle; the '
@@ -1307,12 +1320,209 @@ def scenario_native_manual(base):
             pass
 
 
+def scenario_ack_wake_latch(base):
+    ws = Workspace(base)
+    print('acknowledged wake latch: routine active is quiet, an exact '
+          'receipt wakes alone, a stale pending LOW and a dwell deferral '
+          'never erase the wake, retirement only at a later observed turn '
+          'boundary', flush=True)
+    ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=4000)
+    proc, pid, start, sid = ws.live_child()
+    proc2 = None
+    try:
+        ws.register_task('task-latch', 'worker-l', A1, pending=True)
+        ws.write_own('task-latch', 'worker-l', pid, start, sid, bg=False)
+        start_controller(ws)
+        wait_until(settled_efforts(ws, ['low']), what='LOW waiting')
+
+        # deterministic regression: unknown/routine active turn while the
+        # same trusted native worker still runs - mere activity must never
+        # fabricate the proven turn_in_progress XHIGH (the quiet-wait
+        # decision is unchanged, only the quiet count resets).
+        ws.turn('active', turn_id='t2', turn_status='inProgress')
+        wait_until(lambda: ws.auto_record()['context']['turn_id'] == 't2',
+                   what='the routine active turn is adopted')
+        time.sleep(0.5)
+        record = ws.auto_record()
+        assert record['current']['signal'] == 'quiet_wait', record['current']
+        assert record['current']['effort'] == 'low'
+        assert record['context']['wake'] is False
+        assert ws.efforts() == ['low'], ws.efforts()
+        print('  ok    a routine active turn (named worker still running, '
+              'no fresh receipt) never selects turn_in_progress XHIGH',
+              flush=True)
+
+        # deterministic regression: an exact fresh terminal receipt while
+        # the turn is still active is the ONLY XHIGH source; the wake is
+        # preserved and only intent is queued (no native setter fires
+        # while active).
+        ws.register_task('task-latch', 'worker-l', A1, pending=False)
+        ws.write_receipt('task-latch', 'worker-l', A1, state='succeeded',
+                         exit_code=0)
+        ws.clear_own('task-latch', 'worker-l')
+        wait_until(lambda: (ws.auto_record()['current'] or {}).get('signal')
+                   == 'attempt_terminal_wake',
+                   what='the exact receipt wakes XHIGH while active')
+        record = ws.auto_record()
+        assert record['current']['effort'] == 'xhigh'
+        assert record['context']['wake'] is True
+        assert record['context']['wake_ack'] is False
+        wait_until(lambda: (ws.attach_record()['pending'] or {}).get('effort')
+                   == 'xhigh',
+                   what='the queued wake is recorded as pending intent')
+        time.sleep(0.5)
+        assert ws.efforts() == ['low'], \
+            'no native setter while a turn is active'
+        print('  ok    the exact receipt while active selects the XHIGH '
+              'wake once, keeps the latched wake outstanding and queues '
+              'only intent (zero settings calls while active)', flush=True)
+
+        # the turn completes: the wake applies at the acknowledged idle
+        # boundary, the pending intent is cleared record-only, and the
+        # latched wake still holds until a SUBSEQUENT observed turn
+        # boundary (never at the consumption boundary).
+        ws.turn('idle', turn_id='t2', turn_status='completed',
+                duration_ms=9000)
+        wait_until(settled_efforts(ws, ['low', 'xhigh']),
+                   what='the woken XHIGH applies at the idle boundary')
+        wait_until(lambda: ws.attach_record()['pending'] is None,
+                   what='the consumed pending choice is cleared')
+        wait_until(lambda: ws.auto_record()['context']['wake_ack'] is True,
+                   what='the concrete acknowledged native level arms the '
+                        'latch')
+        time.sleep(0.5)
+        record = ws.auto_record()
+        assert record['context']['wake'] is True
+        assert record['context']['wake_ack'] is True
+        assert ws.efforts() == ['low', 'xhigh'], ws.efforts()
+        attach = ws.attach_record()
+        assert attach['effort']['requested'] == 'xhigh'
+        assert attach['effort']['ack'] == 'acknowledged'
+        print('  ok    the acknowledged matching native requested level '
+              'arms the latch; idle polls alone never retire the wake',
+              flush=True)
+
+        # deterministic regression: a successfully applied wake followed by
+        # a new turn retires exactly at the observed turn boundary, and
+        # only then can the verified quiet wait select LOW again.
+        proc2, pid2, start2, sid2 = ws.live_child()
+        ws.register_task('task-after', 'worker-l', B1, pending=True)
+        ws.write_own('task-after', 'worker-l', pid2, start2, sid2, bg=False)
+        ws.turn('active', turn_id='t3', turn_status='inProgress')
+        wait_until(lambda: ws.auto_record()['context']['wake'] is False,
+                   what='the acknowledged wake retires at the turn boundary')
+        record = ws.auto_record()
+        assert record['context']['wake_ack'] is False
+        assert record['context']['turn_id'] == 't3'
+        assert record['current']['signal'] == 'attempt_terminal_wake'
+        ws.turn('idle', turn_id='t3', turn_status='completed',
+                duration_ms=9000)
+        wait_until(settled_efforts(ws, ['low', 'xhigh', 'low']),
+                   what='LOW after the completed turn of the retired wake')
+        wait_until(lambda: (ws.auto_record()['current'] or {}).get('signal')
+                   == 'quiet_wait',
+                   what='the final quiet wait decision is persisted')
+        record = ws.auto_record()
+        assert record['context']['wake'] is False
+        print('  ok    the successfully applied wake retires only at the '
+              'next observed turn boundary, then the verified quiet wait '
+              'selects LOW again', flush=True)
+    finally:
+        for p in (proc, proc2):
+            if p is not None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+    ws.stop_observer()
+    assert_forbidden_absent(ws)
+    assert_same_thread(ws)
+
+    # deterministic regression: a dwell-deferred apply and a stale pending
+    # LOW queued before the wake can never erase or consume the latched
+    # XHIGH before any native update.
+    ws2 = Workspace(base)
+    print('dwell deferral + stale pending LOW: intent can never erase the '
+          'latched wake', flush=True)
+    ws2.turn('idle', turn_id='t1', turn_status='completed', duration_ms=4000)
+    proc3 = None
+    try:
+        proc3, pid3, start3, sid3 = ws2.live_child()
+        ws2.register_task('task-dwell', 'worker-d', A1, pending=True)
+        ws2.write_own('task-dwell', 'worker-d', pid3, start3, sid3, bg=False)
+        payload, text, code = ws2.attach()
+        assert code == 0, (code, text)
+        payload, text, code = ws2.auto_start('--dwell', '600')
+        assert code == 0, (code, text)
+        assert ws2.auto_record()['dwell'] == 600.0
+        wait_until(settled_efforts(ws2, ['low']), what='LOW waiting')
+
+        # the exact receipt wakes XHIGH, but the dwell defers the apply:
+        # the wake must stay outstanding across the deferral.
+        ws2.register_task('task-dwell', 'worker-d', A1, pending=False)
+        ws2.write_receipt('task-dwell', 'worker-d', A1, state='succeeded',
+                          exit_code=0)
+        ws2.clear_own('task-dwell', 'worker-d')
+        wait_until(lambda: (ws2.auto_record()['current'] or {}).get('signal')
+                   == 'attempt_terminal_wake',
+                   what='the exact receipt wakes XHIGH under the dwell')
+        time.sleep(0.5)
+        record = ws2.auto_record()
+        assert record['context']['wake'] is True
+        assert record['context']['wake_ack'] is False
+        assert ws2.efforts() == ['low'], \
+            'the dwell deferral never erases the wake with a premature call'
+
+        # a stale pending LOW (intent queued before the wake, before any
+        # native update) must never be consumed at an idle boundary while
+        # the wake is outstanding.
+        ws2.inject_pending('low')
+        time.sleep(0.5)
+        record = ws2.auto_record()
+        attach = ws2.attach_record()
+        assert record['current']['signal'] == 'attempt_terminal_wake'
+        assert record['current']['effort'] == 'xhigh'
+        assert record['context']['wake'] is True
+        assert record['context']['wake_ack'] is False
+        assert attach['pending'] is not None
+        assert attach['pending']['effort'] == 'low'
+        assert ws2.efforts() == ['low'], 'a stale pending LOW never applies'
+
+        # a turn wholly missed between polls is an unrelated observation:
+        # it never consumes the unacknowledged wake either.
+        ws2.turn('idle', turn_id='t2b', turn_status='completed',
+                 duration_ms=5000)
+        wait_until(lambda: ws2.auto_record()['context']['turn_id'] == 't2b',
+                   what='the fully missed turn is adopted')
+        time.sleep(0.5)
+        record = ws2.auto_record()
+        attach = ws2.attach_record()
+        assert record['context']['wake'] is True
+        assert record['current']['signal'] == 'attempt_terminal_wake'
+        assert attach['pending'] is not None
+        assert attach['pending']['effort'] == 'low'
+        assert ws2.efforts() == ['low']
+        print('  ok    a dwell-deferred wake, a stale pending LOW and a '
+              'missed turn never consume or erase the latched XHIGH before '
+              'any native update', flush=True)
+    finally:
+        if proc3 is not None:
+            try:
+                proc3.kill()
+            except OSError:
+                pass
+    ws2.stop_observer()
+    assert_forbidden_absent(ws2)
+    assert_same_thread(ws2)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='lead-auto-') as base:
         try:
             scenario_start_guards(base)
             scenario_wire(base)
             scenario_wake(base)
+            scenario_ack_wake_latch(base)
             scenario_manual(base)
             scenario_stop(base)
             scenario_failed_setter(base)
