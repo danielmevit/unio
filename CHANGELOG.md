@@ -4,6 +4,12 @@ Release notes for Unio. Between releases, each task writes a short
 fragment in `changelog.d/`; the fragments are rolled into this file when a
 version is released.
 
+## 0.5.35 — automatic lead effort and managed recovery (unreleased)
+
+- Opt in to automatic Low and XHigh on a supported, already open Codex conversation. A verified worker wait selects Low. An exact worker completion selects XHigh for a future turn, within the owner’s ceiling.
+- Confirm requested effort against the loaded thread and its physical workspace. Keep uncertain updates and owner choices visible. A routine turn alone leaves the current setting in place.
+- Add quick onboarding, clearer managed-session recovery, current Copilot proposal compatibility and worker branch safeguards.
+
 ## 0.5.34 — reliable worker launches and clearer failure reports — 2026-11-23
 
 - Background runs report when the runner has acknowledged startup. Use `unio wait TASK` to get the exact attempt's recorded exit. It can also wait for several tasks, return after the first result, or apply a deadline.

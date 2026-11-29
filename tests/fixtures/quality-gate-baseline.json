@@ -8,7 +8,10 @@
     "test-unio-ledger-diagnostic": "python3 -B tests/unio-ledger-diagnostic.py",
     "test-unio-worker-ref-validation": "python3 -B tests/unio-worker-ref-validation.py",
     "embed-onboarding-check": "python3 -B tools/embed-onboarding.py --check",
-    "test-unio-onboarding": "python3 -B tests/unio-onboarding.py"
+    "test-unio-onboarding": "python3 -B tests/unio-onboarding.py",
+    "test-unio-lead-session-auto": "python3 -B tests/unio-lead-session-auto.py",
+    "test-unio-lead-session-auto-lifecycle": "python3 -B tests/unio-lead-session-auto-lifecycle.py",
+    "test-unio-lead-session-auto-native-events": "python3 -B tests/unio-lead-session-auto-native-events.py"
   },
   "commands": [
     "bash -n unio-install.sh",

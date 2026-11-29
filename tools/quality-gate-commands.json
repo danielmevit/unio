@@ -1518,6 +1518,39 @@
         "managed-lead"
       ],
       "added_self_test": true
+    },
+    {
+      "id": "test-unio-lead-session-auto",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-lead-session-auto.py"
+      ],
+      "lanes": [
+        "managed-lead"
+      ]
+    },
+    {
+      "id": "test-unio-lead-session-auto-lifecycle",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-lead-session-auto-lifecycle.py"
+      ],
+      "lanes": [
+        "managed-lead"
+      ]
+    },
+    {
+      "id": "test-unio-lead-session-auto-native-events",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-lead-session-auto-native-events.py"
+      ],
+      "lanes": [
+        "managed-lead"
+      ]
     }
   ]
 }
