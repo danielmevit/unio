@@ -55,6 +55,16 @@ enclosing workspace. It is local, shared by every worktree, and not pushed.
 - Never edit or delete older entries. Without the local workspace (a fresh
   clone), the continuation prompt and M1 status carry the same facts.
 
+## Official bug board
+
+[GitHub Issues](https://github.com/danielmevit/unio/issues) is the official Unio bug board.
+Follow the [pinned tracking rule](https://github.com/danielmevit/unio/issues/7). Check for an existing
+issue before filing. Create or update one issue for each confirmed defect,
+link it from task and handoff records, and keep public evidence sanitized.
+Use enhancement issues for planned work. Close a bug after recording the
+fixing commit or pull request and verification. Record the first released
+version that includes the fix when it becomes available.
+
 ## Tools and credentials are different
 
 Installed CLIs, native authentication stores and shared tool-managed caches
