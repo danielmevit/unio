@@ -4,11 +4,13 @@ Release notes for Unio. Between releases, each task writes a short
 fragment in `changelog.d/`; the fragments are rolled into this file when a
 version is released.
 
-## 0.5.35 — automatic lead effort and managed recovery (unreleased)
+## 0.5.35 — automatic lead effort and managed recovery — 2026-11-30
 
 - Opt in to automatic Low and XHigh on a supported, already open Codex conversation. A verified worker wait selects Low. An exact worker completion selects XHigh for a future turn, within the owner’s ceiling.
 - Confirm requested effort against the loaded thread and its physical workspace. Keep uncertain updates and owner choices visible. A routine turn alone leaves the current setting in place.
 - Add quick onboarding, clearer managed-session recovery, current Copilot proposal compatibility and worker branch safeguards.
+
+All 137 release checks and seven isolated installation checks passed. A live Codex conversation reported XHigh → Low → XHigh using a local test worker. See [what changed and how to try it](docs/RELEASE-0.5.35.md).
 
 ## 0.5.34 — reliable worker launches and clearer failure reports — 2026-11-23
 
