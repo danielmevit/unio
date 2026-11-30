@@ -264,6 +264,13 @@ def main():
         elif method == 'thread/read':
             thread_id = params.get('threadId')
             state = load_state()
+            if (globals().get('fixture_saw_turns')
+                    and behavior().get('late_manual')):
+                if not state.get('fixture_manual_recorded'):
+                    state.setdefault('efforts', {})[thread_id] = 'high'
+                    state['fixture_manual_recorded'] = True
+                    save_state(state)
+                    log('fixture_owner_effort', observed='high')
             effort = behavior().get('read_effort')
             if effort is None:
                 effort = state.get('efforts', {}).get(thread_id, 'medium')
@@ -282,6 +289,8 @@ def main():
                 thread_doc['cwd'] = read_cwd
             reply({'id': request_id, 'result': {'thread': thread_doc}})
         elif method == 'thread/turns/list':
+            if behavior().get('late_manual'):
+                globals()['fixture_saw_turns'] = True
             if behavior().get('turns_malformed'):
                 reply({'id': request_id, 'result': {
                     'data': [{'id': 'x'}]}})
@@ -1359,6 +1368,124 @@ def scenario_interrupted(base):
     assert_same_thread(ws)
 
 
+def scenario_late_manual_interleaving(base):
+    ws = Workspace(base)
+    print('a manual HIGH arriving after turn metadata suspends automation '
+          'before any setter', flush=True)
+    ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=3000)
+    proc, pid, start, sid = ws.live_child()
+    try:
+        ws.register_task('task-manual-window', 'worker-manual', A1,
+                         pending=True)
+        ws.write_own('task-manual-window', 'worker-manual', pid, start, sid,
+                     bg=False)
+        ws.behavior({'late_manual': True})
+        start_controller(ws)
+        wait_until(lambda: any(row.get('event') == 'fixture_owner_effort'
+                               for row in ws.wire()),
+                   what='the fake owner changes the second read to HIGH')
+        wait_until(lambda: ws.auto_record()['suspended'] == 'native',
+                   what='the persisted native suspension is observed')
+        assert ws.settings_calls() == [], ws.settings_calls()
+        attach = ws.attach_record()
+        assert attach['auto'] is False
+        assert attach['native']['effort'] == 'high'
+        assert ws.auto_record()['suspended'] == 'native'
+        print('  ok    the second same-thread read observes HIGH and suspends '
+              'without a settings RPC', flush=True)
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    ws.stop_observer()
+    assert_forbidden_absent(ws)
+    assert_same_thread(ws)
+
+
+def scenario_late_low_lost_ownership(base):
+    ws = Workspace(base)
+    print('a dwell-deferred quiet LOW is not written after its live owner '
+          'becomes unknown', flush=True)
+    ws.turn('idle', turn_id='t1', turn_status='completed', duration_ms=3000)
+    proc = None
+    proc2 = None
+    try:
+        proc, pid, start, sid = ws.live_child()
+        ws.register_task('task-late-initial', 'worker-late-initial', A1,
+                         pending=True)
+        ws.write_own('task-late-initial', 'worker-late-initial', pid, start,
+                     sid, bg=False)
+        payload, text, code = ws.attach()
+        assert code == 0, (code, text)
+        payload, text, code = ws.auto_start('--dwell', '5')
+        assert code == 0, (code, text)
+        wait_until(settled_efforts(ws, ['low']), what='initial verified LOW')
+
+        ws.register_task('task-late-initial', 'worker-late-initial', A1,
+                         pending=False)
+        ws.write_receipt('task-late-initial', 'worker-late-initial', A1,
+                         exit_code=0)
+        ws.clear_own('task-late-initial', 'worker-late-initial')
+        wait_until(settled_efforts(ws, ['low', 'xhigh']),
+                   what='the exact receipt applies verified XHIGH')
+        wait_until(lambda: ws.auto_record()['context']['wake_ack'] is True,
+                   what='the XHIGH wake is acknowledged')
+        record = ws.auto_record()
+        assert record['dwell'] == 5.0
+        dwell_deadline = time.monotonic() + record['dwell']
+
+        ws.turn('active', turn_id='t2', turn_status='inProgress')
+        wait_until(lambda: ws.auto_record()['context']['turn_id'] == 't2'
+                   and ws.auto_record()['context']['wake'] is False,
+                   what='the acknowledged wake retires at the next turn boundary')
+        proc2, pid2, start2, sid2 = ws.live_child()
+        ws.register_task('task-disappears', 'worker-disappears', A2,
+                         pending=True)
+        ws.write_own('task-disappears', 'worker-disappears', pid2, start2,
+                     sid2, bg=False)
+        ws.turn('idle', turn_id='t2', turn_status='completed', duration_ms=3000)
+        wait_until(lambda: (ws.auto_record()['current'] or {}).get('signal')
+                   == 'quiet_wait' and len(ws.settings_calls()) == 2,
+                   what='quiet LOW is selected but deferred by dwell')
+        ws.clear_own('task-disappears', 'worker-disappears')
+        wait_until(lambda: any(row.get('task') == 'task-disappears'
+                               and row.get('state') == 'unknown'
+                               for row in ws.auto_record()['workers']),
+                   what='the lost owner has an unknown exit')
+
+        def thread_read_count():
+            return sum(row.get('method') == 'thread/read'
+                       for row in ws.wire())
+
+        unknown_poll_count = thread_read_count()
+        wait_until(lambda: time.monotonic() >= dwell_deadline, timeout=9,
+                   what='the original dwell deadline passes')
+        polls_at_deadline = thread_read_count()
+        assert polls_at_deadline >= unknown_poll_count
+        wait_until(lambda: thread_read_count() > polls_at_deadline, timeout=9,
+                   what='the observer polls again after the dwell deadline')
+
+        assert ws.efforts() == ['low', 'xhigh'], ws.efforts()
+        assert len(ws.settings_calls()) == 2, ws.settings_calls()
+        record = ws.auto_record()
+        assert any(row.get('task') == 'task-disappears'
+                   and row.get('state') == 'unknown'
+                   for row in record['workers']), record['workers']
+        print('  ok    a post-deadline observer poll confirms no deferred '
+              'LOW setter fires after ownership is lost', flush=True)
+    finally:
+        for child in (proc, proc2):
+            if child is not None:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+    ws.stop_observer()
+    assert_forbidden_absent(ws)
+    assert_same_thread(ws)
+
+
 def scenario_native_manual(base):
     ws = Workspace(base)
     print('native manual change suspends automation and is never '
@@ -1895,6 +2022,8 @@ def main():
             scenario_failed_setter(base)
             scenario_degraded_metadata(base)
             scenario_interrupted(base)
+            scenario_late_manual_interleaving(base)
+            scenario_late_low_lost_ownership(base)
             scenario_native_manual(base)
         finally:
             for ws in WORKSPACES:
