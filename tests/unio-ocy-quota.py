@@ -207,13 +207,21 @@ class OfflineQuotaAndWorktreeTests(unittest.TestCase):
         git(wt, 'cherry-pick', '--abort')
         rb = git(wt, 'rebase', 'bulk-side', check=False)
         self.assertNotEqual(rb.returncode, 0)
-        write_fake_grok(bin_dir, 'import sys\nprint("rebase conflict")\nsys.exit(21)\n')
+        sentinel = (Path(self.tmp) / 'rebase-worker-launched').resolve()
+        write_fake_grok(
+            bin_dir,
+            f'import pathlib, sys\npathlib.Path({str(sentinel)!r}).write_text("launched")\nprint("rebase conflict")\nsys.exit(21)\n',
+        )
         (proj / 'coord' / 'tasks' / 'T2_RB.md').write_text('# T2_RB\nRebase.\n')
+        unmerged_before = git(wt, 'ls-files', '--unmerged').stdout
         res_rb = subprocess.run([unio, 'run', 'grok', 'T2_RB'], cwd=proj, env=env, text=True, capture_output=True)
-        self.assertEqual(res_rb.returncode, 21)
-        self.assertIn('REBASE in progress', res_rb.stdout)
+        self.assertEqual(res_rb.returncode, 1)
+        self.assertIn('detached HEAD', res_rb.stderr)
+        self.assertIn("expected branch 'agent/grok'", res_rb.stderr)
         self.assertTrue((Path(gd) / 'rebase-merge').exists() or (Path(gd) / 'REBASE_HEAD').exists())
         self.assertFalse((conf_dir / 'off' / 'grok').exists())
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(git(wt, 'ls-files', '--unmerged').stdout, unmerged_before)
 
     def test_quote_and_json_imitation_actual_exit_and_manual_hold_authority(self):
         proj, _, unio, conf_dir, bin_dir, env = setup_project(self.tmp)
