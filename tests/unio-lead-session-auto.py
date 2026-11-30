@@ -1233,6 +1233,57 @@ def scenario_failed_setter(base):
     assert_same_thread(ws)
 
 
+def scenario_degraded_metadata(base):
+    ws = Workspace(base)
+    print('degraded metadata: an exact completion remains pending until '
+          'metadata is valid', flush=True)
+    proc, pid, start, sid = ws.live_child()
+    try:
+        aid = A1
+        ws.turn('idle', 't1', 'completed', 3000)
+        ws.register_task('task-metadata', 'worker-m', aid, pending=True)
+        ws.write_own('task-metadata', 'worker-m', pid, start, sid, bg=False)
+        start_controller(ws)
+        wait_until(settled_efforts(ws, ['low']), what='verified waiting LOW')
+
+        ws.behavior({'read_status': 'systemError'})
+        ws.register_task('task-metadata', 'worker-m', aid, pending=False)
+        ws.write_receipt('task-metadata', 'worker-m', aid, exit_code=0)
+        ws.clear_own('task-metadata', 'worker-m')
+        wait_until(lambda: any(w['task'] == 'task-metadata'
+                               and w['worker'] == 'worker-m'
+                               and w['attempt_id'] == aid
+                               and w['state'] == 'terminal'
+                               and w['exit_code'] == 0
+                               for w in ws.auto_record()['workers']),
+                   what='the exact worker is observed terminal during systemError')
+        record = ws.auto_record()
+        assert aid not in record['context']['seen_receipts'], \
+            'invalid metadata must not acknowledge the completion receipt'
+        assert not record['context']['wake'], \
+            'invalid metadata must leave the wake unset'
+        assert ws.efforts() == ['low'], \
+            'no XHIGH may go on the wire while metadata is invalid'
+
+        ws.behavior({'read_status': 'idle'})
+        wait_until(settled_efforts(ws, ['low', 'xhigh']),
+                   what='the exact completion wakes XHIGH after recovery')
+        assert ws.efforts() == ['low', 'xhigh']
+        assert_same_thread(ws)
+        print('  ok    the exact completion stays unacknowledged during '
+              'systemError and wakes XHIGH on the same thread after recovery',
+              flush=True)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        proc.wait(timeout=5)
+        ws.stop_observer()
+    assert_forbidden_absent(ws)
+
+
 def scenario_interrupted(base):
     ws = Workspace(base)
     print('interrupted attempt: exact evidence unavailable keeps the '
@@ -1842,6 +1893,7 @@ def main():
             scenario_manual(base)
             scenario_stop(base)
             scenario_failed_setter(base)
+            scenario_degraded_metadata(base)
             scenario_interrupted(base)
             scenario_native_manual(base)
         finally:

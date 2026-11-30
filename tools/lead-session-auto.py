@@ -2195,7 +2195,7 @@ def observe_cycle(root, record):
             'native_ack_at': attach_record['effort']['updated_at'],
         }
         _maybe_decide(record, facts)
-        if new_wake:
+        if new_wake and facts['metadata_ok']:
             # The wake was consumed by the policy: append in FIFO chronological
             # order (never lexicographic eviction) and retire watched entries
             # whose scoped ownership is already gone.
