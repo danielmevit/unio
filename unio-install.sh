@@ -34406,8 +34406,9 @@ def _apply_decision(root, record, attach_record, conn, thread_id, decision,
             member_error + '; no automatic settings call was made', 256)
         return 'skipped'
     observed_effort = reading['reasoning_effort']
-    if (observed_effort is not None
-            and observed_effort not in _anchor_values(attach_record)):
+    anchors = _anchor_values(attach_record)
+    if (anchors and observed_effort is not None
+            and observed_effort not in anchors):
         attach_record['auto'] = False
         at._observe(attach_record, reading)
         with at._record_guard(root):

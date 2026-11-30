@@ -895,14 +895,22 @@ def scenario_transient_lock_contention(base):
     pid = payload['auto']['observer']['pid']
     wait_until(lambda: (ws.status()['requested'] or {}).get('effort') == 'low',
                what='initial LOW settled')
+    wait_until(lambda: any(
+        watched.get('attempt_id') == A1
+        and watched.get('state') == 'running'
+        for watched in ws.auto_record()['context']['watched']),
+        what='A1 is running in watched context')
 
-    # Hold attach.lock past ml.LOCK_WAIT (5.0s) while an active turn tries
-    # to queue pending via at._record_guard(root)
+    # Hold attach.lock past ml.LOCK_WAIT (5.0s) while the real terminal
+    # XHIGH wake tries to queue pending via at._record_guard(root).
     attach_lock = ws.root / 'coord' / 'lead-session-attach' / 'attach.lock'
     fd = os.open(attach_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         ws.turn('active', turn_id='t2', turn_status='inProgress')
+        ws.register_task('task-lock', 'worker-l', A1, pending=False)
+        ws.write_receipt('task-lock', 'worker-l', A1, exit_code=0)
+        ws.clear_own('task-lock', 'worker-l')
         wait_until(lambda: 'temporary state/lock refusal' in
                    (ws.auto_record()['last_cycle_error'] or ''),
                    timeout=15.0,
@@ -918,19 +926,17 @@ def scenario_transient_lock_contention(base):
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
-    # The routine active turn must NOT fabricate the proven turn_in_progress
-    # XHigh anymore: recovery re-queues only the STILL-current LOW intent
-    # (a pending field is intent only) with the acknowledged requested level
-    # untouched.
+    # Recovery queues the real terminal XHIGH wake while preserving the
+    # acknowledged LOW request during the active turn.
     wait_until(lambda: ws.status()['last_cycle_error'] is None
-               and (ws.status()['pending'] or {}).get('effort') == 'low',
+               and (ws.status()['pending'] or {}).get('effort') == 'xhigh',
                timeout=15.0,
                what='observer recovers after attach.lock clears')
     status = ws.status()
     assert status['auto']['observer']['alive'] is True
     assert status['requested']['effort'] == 'low'
     assert status['requested']['ack'] == 'acknowledged'
-    assert (ws.status()['current'] or {}).get('signal') == 'quiet_wait'
+    assert (status['current'] or {}).get('signal') == 'attempt_terminal_wake'
     ws.stop_observer()
 
     # Exercise observer_main in a separated child process main thread so
