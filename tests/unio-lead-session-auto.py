@@ -1598,10 +1598,20 @@ def scenario_native_identity(base):
         wait_until(settled_efforts(ws, ['low', 'xhigh', 'low']),
                    what='LOW returns after the retired wake')
 
+        # Establish scoped live ownership before the test workspace
+        # moves. A terminal receipt without that history is ignored.
+        ws.register_task('task-ident2', 'worker-i', B1, pending=True)
+        ws.write_own('task-ident2', 'worker-i', pid, start, sid, bg=False)
+        wait_until(lambda: any(
+            entry['attempt_id'] == B1 and entry['state'] == 'running'
+            for entry in ws.auto_record()['context']['watched']),
+            what='the second exact attempt is observed before it completes')
+
         # a foreign cwd refuses with ZERO settings calls (pre-write).
         ws.behavior({'read_cwd': str(foreign)})
         ws.register_task('task-ident2', 'worker-i', B1, pending=False)
         ws.write_receipt('task-ident2', 'worker-i', B1, exit_code=0)
+        ws.clear_own('task-ident2', 'worker-i')
         wait_until(lambda: 'not physically inside this workspace'
                    in (ws.auto_record()['last_cycle_error'] or ''),
                    what='the foreign cwd is refused before any write')
