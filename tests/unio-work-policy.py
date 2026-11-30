@@ -282,11 +282,24 @@ with tempfile.TemporaryDirectory(prefix='work-policy-') as directory:
           'unio mode [fast|balanced|thorough]' in unio('help').stdout
           and 'yolo/medium/safe stay accepted' in unio('help').stdout
           and 'unio policy [--json]' in unio('help').stdout)
-    completion = (base / 'completion' / 'unio').read_text()
-    check('completion offers switches and values',
-          'mode tier lead account policy' in completion
-          and 'fast balanced thorough yolo medium safe' in completion
-          and 'low medium high' in completion)
+    completion_path = base / 'completion' / 'unio'
+    def complete(*words):
+        result = subprocess.run(
+            ['bash', '-c',
+             'source "$1" || exit $?; shift; COMP_WORDS=("$@"); '
+             'COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); COMPREPLY=(); '
+             '_unio || :; printf "%s\\n" "${COMPREPLY[@]}"',
+             'bash', str(completion_path), *words],
+            capture_output=True, text=True, timeout=20, env=env, cwd=repo)
+        return set(result.stdout.splitlines()) if result.returncode == 0 else set()
+
+    check('completion offers work-policy commands',
+          {'mode', 'tier', 'lead', 'account', 'policy'} <= complete('unio', ''))
+    check('completion offers mode values and aliases',
+          {'fast', 'balanced', 'thorough', 'yolo', 'medium', 'safe'}
+          <= complete('unio', 'mode', ''))
+    check('completion offers tier values',
+          {'low', 'medium', 'high'} <= complete('unio', 'tier', ''))
     check('fresh guide still installed', guide.is_file())
 
     # mock regressions
