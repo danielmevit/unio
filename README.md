@@ -634,6 +634,8 @@ and [findings index](docs/RESEARCH-FINDINGS.md) hold the details.
 
 ## Development & AI disclosure
 
+Report and track bugs on the [official Unio bug board](https://github.com/danielmevit/unio/issues). Include the Unio version and a small example of what happened.
+
 Unio is designed, directed and maintained by [damt.xyz](https://damt.xyz) with extensive use of generative AI tools, from start to finish: most of the code and tests, the documentation, packaging and build automation, the website, other marketing materials, and ongoing maintenance.
 
 Unlike damt.xyz's other apps, Unio is itself an AI tool: when you run it, it coordinates the AI coding agents you choose, and they work with your code through their providers. See the [privacy page](https://unio.damt.xyz/privacy/) for what that means for your data.
