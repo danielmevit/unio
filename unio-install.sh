@@ -34405,6 +34405,17 @@ def _apply_decision(root, record, attach_record, conn, thread_id, decision,
         record['last_cycle_error'] = at._bounded_utf8(
             member_error + '; no automatic settings call was made', 256)
         return 'skipped'
+    observed_effort = reading['reasoning_effort']
+    if (observed_effort is not None
+            and observed_effort not in _anchor_values(attach_record)):
+        attach_record['auto'] = False
+        at._observe(attach_record, reading)
+        with at._record_guard(root):
+            at._save_record(root, attach_record)
+        reason = ('the fresh pre-write native reasoning effort is outside '
+                  'the automatic anchors; automatic control was suspended')
+        _suspend(root, record, 'native', reason)
+        return 'skipped'
     # Advertisement honesty, exactly like the 0.5.33 phase path: no level
     # substitution; the thread's own model must advertise the level.
     model = reading['model']
@@ -34587,14 +34598,16 @@ def observe_cycle(root, record):
             aid = event['attempt_id']
             if aid not in seen and aid not in new_wake:
                 new_wake.append(aid)
+        pending = attach_record['pending']
         facts = {
             'metadata_ok': reading['status_type'] in ('idle', 'active'),
             'status': reading['status_type'],
             'turn': latest,
             'new_wake': new_wake,
             'waiting_verified': attached_ok and scan['waiting_verified'],
-            'pending_effort': (attach_record['pending']['effort']
-                               if attach_record['pending'] else None),
+            'pending_effort': (pending['effort']
+                               if pending and pending.get('reason') !=
+                               'auto: quiet_wait' else None),
             'native_requested': attach_record['effort']['requested'],
             'native_ack': attach_record['effort']['ack'],
             'native_fresh': fresh,
@@ -34624,7 +34637,16 @@ def observe_cycle(root, record):
             record['context']['watched'] = updated_watched[:WATCHED_BOUND]
         current = record['current']
         applied = None
+        quiet_wait_eligible = (
+            reading['status_type'] == 'idle'
+            and facts['metadata_ok'] is True
+            and facts['waiting_verified'] is True
+            and record['context']['turn_status'] == 'completed'
+            and record['context']['quiet'] >= record['quiet_polls']
+            and record['context']['wake'] is False)
         if current is not None \
+                and (current.get('signal') != 'quiet_wait'
+                     or quiet_wait_eligible) \
                 and _apply_due(root, record, attach_record,
                               reading['status_type']):
             if record['last_apply_at'] and \
