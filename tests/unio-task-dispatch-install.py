@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Offline install tests for the packaged explicit `unio dispatch` helper.
 
 A copied standalone installer runs into a disposable fixture with spaces in

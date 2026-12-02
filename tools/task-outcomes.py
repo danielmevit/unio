@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Declared task outcome metadata (docs/development/REPORT-OUTCOME-CONTRACT.md).
 
 An optional '## Outcome' section in a task file declares exactly one plain

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Draw the Unio logos and dot lines into docs/brand/.
 
 The logo is the word UNIO set in Doto (SIL OFL 1.1, The Doto Project

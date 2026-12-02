@@ -1,6 +1,6 @@
 # Unio — Copyright (C) 2026 Daniel Mitev; Daniel Mevit (@danielmevit)
 # https://github.com/danielmevit/unio
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE. No warranty.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty.
 """Focused checks for the read-only /api/limits view; only a deterministic fake CLI runs."""
 import http.client
 import importlib.util

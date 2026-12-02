@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Background launch acknowledgement and `unio wait` against the installed CLI.
 
 Real public commands only (run -b, wait, kill, stop, resume, tier); the sole

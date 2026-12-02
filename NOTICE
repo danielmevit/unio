@@ -1,42 +1,20 @@
-Unio — Your AIs, in sync.
-Copyright (C) 2026 Daniel Mitev
+Unio (Your AIs, in sync.)
+Copyright 2026 Daniel Mitev
 Public attribution: Daniel Mevit (@danielmevit)
-Original project: https://github.com/danielmevit/unio
+Original project: https://github.com/damt-xyz/unio
 
 Unless otherwise indicated, original Unio code and documentation
-are licensed under the GNU Affero General Public License, version 3 only
-(SPDX-License-Identifier: AGPL-3.0-only).
+are licensed under the Apache License, Version 2.0
+(SPDX-License-Identifier: Apache-2.0).
 
-This program is free software: you can redistribute it and/or modify it
-under the terms of the GNU Affero General Public License as published by
-the Free Software Foundation, version 3 of the License.
+This product includes software developed by Daniel Mitev (damt.xyz).
+See LICENSE or https://www.apache.org/licenses/LICENSE-2.0 for the full
+license text.
 
-This program is distributed in the hope that it will be useful, but
-WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero
-General Public License for more details, including liability limitations
-subject to applicable law.
+Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied. No warranty.
 
-You should have received a copy of the GNU Affero General Public License
-along with this program. See LICENSE or https://www.gnu.org/licenses/.
-
-Preserve the required copyright, licensing and warranty notices when
-redistributing covered copies or modified versions, as the license requires.
-
-Additional terms under GNU AGPLv3 sections 7(b) and 7(c)
-
-For original Unio material copyrighted by Daniel Mitev:
-
-1. Preserve the following reasonable author attribution in that material
-   or in the Appropriate Legal Notices displayed by works containing it:
-
-   Unio — Copyright (C) 2026 Daniel Mitev
-   Public attribution: Daniel Mevit (@danielmevit)
-   Original project: https://github.com/danielmevit/unio
-
-2. Do not misrepresent the origin of that material. Modified versions of
-   that material must be marked as different from the original Unio.
-
-These terms concern covered Unio material. They do not require
-credit in independent projects merely developed using the tool. They do
-not prohibit selling copies in compliance with the GNU AGPLv3.
+Preserve copyright, attribution, and NOTICE notices when redistributing
+copies or modified versions as required by Apache License 2.0 Section 4.
+Trademarks (including the Unio name and logo) are not granted by this
+license (Apache License 2.0 Section 6).

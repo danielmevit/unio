@@ -1,5 +1,5 @@
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Bounded WIP extension embedded in the native safe-save namespace.
 
 No provider calls. Observations, ownership, private IO and index parsing use

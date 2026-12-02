@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev; Daniel Mevit (@danielmevit).
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Installed offline save workflows and descriptor-bound storage validation."""
 import collections
 import hashlib

@@ -1,6 +1,6 @@
 /* Unio — Copyright (C) 2026 Daniel Mitev; Daniel Mevit (@danielmevit).
    https://github.com/danielmevit/unio
-   SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE. No warranty. */
+   SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty. */
 // Runs before the first paint (loaded without defer): applies a saved Light or
 // Dark choice at once, so the page never flashes the other theme while the
 // deferred scripts load. System needs nothing here; the stylesheet follows it.

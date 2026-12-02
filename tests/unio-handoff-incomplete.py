@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional attribution/origin terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; additional attribution/origin terms in NOTICE.
 """Failed/interrupted report-only handoff recovery contract.
 
 Real mock-only native lifecycle (install + `unio init mock`); no provider

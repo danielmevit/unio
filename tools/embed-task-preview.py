@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 """Keep the standalone installer's task-preview helper byte-identical.
 
 Embeds tools/task-preview.sh into the installer as:

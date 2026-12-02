@@ -1,7 +1,7 @@
 // Unio — Copyright (C) 2026 Daniel Mitev
 // Public attribution: Daniel Mevit (@danielmevit)
 // Original project: https://github.com/danielmevit/unio
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 // Additional attribution/origin terms: NOTICE (AGPLv3 sections 7(b), 7(c)).
 // See LICENSE and NOTICE; distributed without warranty.
 const assert = require("node:assert/strict");

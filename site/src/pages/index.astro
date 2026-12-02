@@ -59,7 +59,7 @@ for (const ch of build) {
 const readouts = [
   { label: "Version", value: version },
   { label: "Platform", value: "Linux · WSL" },
-  { label: "License", value: "AGPL-3.0" },
+  { label: "License", value: "Apache-2.0" },
   { label: "Cost", value: "Free" },
 ];
 
@@ -220,7 +220,7 @@ const notes = [
 const faqs = [
   {
     q: "Does it cost anything?",
-    a: "No. Unio is free and open source under AGPL-3.0. It works with the AI plans you already have, each signed in its own way, so you need no separate API keys. Real tasks use your plans' normal allowance; a second AI reviewing the work uses a little more.",
+    a: "No. Unio is free and open source under Apache-2.0. It works with the AI plans you already have, each signed in its own way, so you need no separate API keys. Real tasks use your plans' normal allowance; a second AI reviewing the work uses a little more.",
   },
   {
     q: "Which AI tools do I need?",
@@ -285,7 +285,7 @@ const faqs = [
       applicationCategory: "DeveloperApplication",
       operatingSystem: "Linux, Windows (WSL)",
       softwareVersion: version,
-      license: "https://www.gnu.org/licenses/agpl-3.0.html",
+      license: "https://www.apache.org/licenses/LICENSE-2.0",
       offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
       url: site,
       codeRepository: repo,
@@ -333,7 +333,7 @@ const faqs = [
           <p class="script sec-readout" aria-hidden="true">
             <span>unio://workspace · lead ⇄ workers ⇄ reviewers</span>
             <span>isolation 1 branch / worker · checks before merge</span>
-            <span>build {version} · {builtOn} · agpl-3.0-only</span>
+            <span>build {version} · {builtOn} · apache-2.0</span>
           </p>
         </div>
 
@@ -500,7 +500,7 @@ const faqs = [
           <a class="tab" href={`${repo}/releases`} target="_blank" rel="noopener noreferrer">Releases<span class="sr-only"> (opens in a new tab)</span></a>
           <a class="tab" href={doc("CHANGELOG.md")} target="_blank" rel="noopener noreferrer">Changelog<span class="sr-only"> (opens in a new tab)</span></a>
           <a class="tab" href={`${base}/privacy/`}>Privacy</a>
-          <a class="tab" href={doc("LICENSE")} title="GNU Affero General Public License v3.0" aria-label="License: GNU Affero General Public License v3.0 (opens in a new tab)" target="_blank" rel="noopener noreferrer">AGPL</a>
+          <a class="tab" href={doc("LICENSE")} title="Apache License 2.0" aria-label="License: Apache License 2.0 (opens in a new tab)" target="_blank" rel="noopener noreferrer">Apache-2.0</a>
         </nav>
       </div>
     </footer>

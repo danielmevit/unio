@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms: NOTICE.
+# SPDX-License-Identifier: Apache-2.0; additional terms: NOTICE.
 """Machine-level AI CLI version facts and explicit, manual-only updates.
 
 Installed by tools/embed-cli-updates.py as $CONF_DIR/lib/cli-updates.py and

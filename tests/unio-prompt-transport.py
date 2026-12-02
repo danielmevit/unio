@@ -2,8 +2,8 @@
 # Unio — Copyright (C) 2026 Daniel Mitev
 # Public attribution: Daniel Mevit (@danielmevit)
 # Original project: https://github.com/danielmevit/unio
-# SPDX-License-Identifier: AGPL-3.0-only
-# Additional attribution/origin terms: NOTICE (AGPLv3 sections 7(b), 7(c)).
+# SPDX-License-Identifier: Apache-2.0
+# See LICENSE and NOTICE for attribution and warranty terms.
 # See LICENSE and NOTICE; distributed without warranty.
 """Fresh shipped defaults pass >180000-byte prompts to fake provider CLIs by
 stdin/file, never argv: native run and native review, offline only."""

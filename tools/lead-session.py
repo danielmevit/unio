@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Native `unio lead-session` CLI — adaptive-effort owned lead controller.
 
 Experimental vertical slice for contracts 0532-ADAPTIVE-LEAD-EFFORT

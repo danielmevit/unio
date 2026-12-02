@@ -642,23 +642,17 @@ Throughout, a real person steers the work and decides what is released.
 
 ## License
 
-Unio is licensed under **AGPL-3.0-only**, with attribution and origin
-terms under sections 7(b) and 7(c). Copyright (C) 2026
-**Daniel Mitev**, publicly **Daniel Mevit (@danielmevit)**. See
+Unio is licensed under the **[Apache License, Version 2.0](LICENSE)** (`Apache-2.0`).
+Copyright 2026 **Daniel Mitev**, publicly **Daniel Mevit (@danielmevit)**. See
 [LICENSE](LICENSE) and [NOTICE](NOTICE), or run `unio license`.
 
-Commercial use and compliant forks are allowed. Covered redistributed
-derivatives must preserve the **Unio** name and original author
-credit in the reused material or appropriate legal notices, identify
-modified versions, and meet the license's
-source-sharing requirements; modified network versions must offer source
-to their remote users. Merely using the tool to build an independent
-project does not place that project under AGPL.
+Free to use, modify, redistribute, and contribute (commercial use included);
+keep copyright and `NOTICE` attributions intact, and use a distinct name and
+logo for forks. Using Unio to build an independent project does not place that
+project under Unio's license.
 
-Companies seeking permissions for proprietary integration can request a
-separate paid agreement. The software comes without warranty, and liability
-limits apply subject to applicable law. Read the
-[licensing and commercial-use guide](docs/LICENSING.md) for details.
+The software comes without warranty, and liability limits apply subject to
+applicable law. Read the [licensing guide](docs/LICENSING.md) for details.
 
 ![](docs/brand/patterns/line.svg)
 

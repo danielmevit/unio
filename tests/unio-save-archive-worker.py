@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev; Daniel Mevit (@danielmevit).
 # https://github.com/danielmevit/unio
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE. No warranty.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty.
 """Offline explicit `unio save archive-worker` planning and application.
 
 Reproduces the protected-latest cap in tiny private fixtures (clones of one

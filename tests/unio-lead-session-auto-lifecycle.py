@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Lifecycle and fault-truthfulness suite for the automatic effort controller.
 
 Offline deterministic tests covering the 0.5.34 observer/control lifecycle

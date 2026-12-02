@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 # Frozen 0.5.29 reviews/result reader. See PROVENANCE.md. This is not the
 # current engine: it only exposes the 0.5.29 quality reviews and result
 # commands used to prove the new report-review namespace is ignored.

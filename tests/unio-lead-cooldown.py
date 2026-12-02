@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 """Offline clock, durable controls and actual local process/protocol acceptance.
 
 No real Codex, user config, authentication, network, model call or global install.
