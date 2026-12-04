@@ -81,7 +81,7 @@ machine without important keys. AI tools send your prompts and code to their pro
 
 ## Contributing
 
-- Issues and ideas are welcome. Before a larger change, open an issue so we can agree on the approach.
+- Issues and ideas are welcome.
 - Keep `bash tools/quality-check.sh` passing; none of the checks call a live provider.
 - [Build from source and contribute](docs/development/build-from-source.md) has the steps; the
   [development index](docs/development/README.md) has the project's working rules.
