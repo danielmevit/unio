@@ -1,5 +1,26 @@
 # Unio documentation
 
+Unio brings AI agents from different AI labs together to build and improve your project. Start with the
+[README](../README.md) for the short version; the pages below have the details.
+
+## Using Unio
+
+- [Install Unio](user/install.md): requirements, the free rehearsal, where files live, first real task, updates
+- [Start with your AI](user/start-with-your-ai.md): the lead prompt, new projects, several projects, replacing a lead
+- [Features](user/features.md): everything Unio does, with dashboard screenshots
+- [How Unio works](user/how-it-works.md): a task step by step, under the hood, everyday commands, limits and safety
+- [Choose how Unio works](user/workflow-choices.md): review protocol, reasoning effort, coordination tier, allowance
+  tracking
+- [FAQ](user/faq.md): cost, tools, Windows and Mac, safety, usage limits, permissions
+
+## For contributors
+
+- [Build from source and contribute](development/build-from-source.md)
+- [Development index](development/README.md) and [roadmap](development/ROADMAP.md)
+- [Changelog](../CHANGELOG.md)
+
+## Reference guides
+
 | Start here | Read |
 | --- | --- |
 | Install and configure Unio | [Setup](SETUP.md) · [Complete guide](GUIDEBOOK.md) |
