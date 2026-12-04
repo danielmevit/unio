@@ -17,7 +17,7 @@ const url = "https://unio.damt.xyz/privacy/";
 const title = "Privacy — Unio";
 const description =
   "Unio runs on your own machine. It has no account and sends no usage data; the AI coding tools you connect work through their own providers.";
-const repo = "https://github.com/danielmevit/unio";
+const repo = "https://github.com/damt-xyz/unio";
 const doc = (path: string) => `${repo}/blob/main/${path}`;
 const year = 2026;
 const builtOn = new Date().toISOString().slice(0, 10).split("-").reverse().join(".");
@@ -29,7 +29,7 @@ const builtOn = new Date().toISOString().slice(0, 10).split("-").reverse().join(
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
-    <meta name="author" content="Daniel Mevit" />
+    <meta name="author" content="damt.xyz" />
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#1c1c1c" />
     <link rel="canonical" href={url} />
@@ -85,7 +85,7 @@ const builtOn = new Date().toISOString().slice(0, 10).split("-").reverse().join(
 
     <footer class="foot-hud">
       <div class="wrap foot-inner">
-        <p>© {year} Daniel Mevit · Made by <a href="https://damt.xyz" target="_blank" rel="noopener noreferrer">damt.xyz<span class="sr-only"> (opens in a new tab)</span></a></p>
+        <p>© {year} damt.xyz</p>
         <div class="stamp" aria-hidden="true"><span>build {version} · published {builtOn}</span></div>
         <nav class="tabs" aria-label="Project links">
           <a class="tab" href={repo} target="_blank" rel="noopener noreferrer">GitHub<span class="sr-only"> (opens in a new tab)</span></a>

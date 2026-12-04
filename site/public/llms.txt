@@ -6,7 +6,7 @@
 - Source: https://github.com/damt-xyz/unio
 - Releases: https://github.com/damt-xyz/unio/releases
 - License: Apache-2.0. Free and open source.
-- Author: Daniel Mevit
+- Author: damt.xyz (https://damt.xyz)
 - Development: built by damt.xyz with extensive use of generative AI tools (code, tests, documentation,
   packaging, website, marketing materials, maintenance), steered by a real person who decides what is released.
   Unio itself is an AI tool: it coordinates the AI coding agents you choose, which work through their providers.

@@ -27,7 +27,7 @@ const site = "https://unio.damt.xyz/";
 const title = "Unio — Your AIs, in sync.";
 const description =
   "Free, open-source tool that brings AI agents from different AI labs into one team. A lead delegates the work, other agents review the changes, and you stay in control. Linux and Windows through WSL.";
-const repo = "https://github.com/danielmevit/unio";
+const repo = "https://github.com/damt-xyz/unio";
 const doc = (path: string) => `${repo}/blob/main/${path}`;
 const year = 2026;
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -197,7 +197,7 @@ const steps = [
 ];
 
 const commands = [
-  "git clone https://github.com/danielmevit/unio.git",
+  "git clone https://github.com/damt-xyz/unio.git",
   "cd unio",
   "bash unio-install.sh",
   'export PATH="$HOME/.local/bin:$PATH"',
@@ -256,7 +256,7 @@ const faqs = [
     </script>
     <title>{title}</title>
     <meta name="description" content={description} />
-    <meta name="author" content="Daniel Mevit" />
+    <meta name="author" content="damt.xyz" />
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#1c1c1c" />
     <link rel="canonical" href={site} />
@@ -289,7 +289,7 @@ const faqs = [
       offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
       url: site,
       codeRepository: repo,
-      author: { "@type": "Person", name: "Daniel Mevit" },
+      author: { "@type": "Organization", name: "damt.xyz", url: "https://damt.xyz" },
     })} />
   </head>
   <body>
@@ -490,7 +490,7 @@ const faqs = [
 
     <footer class="foot-hud">
       <div class="wrap foot-inner">
-        <p>© {year} Daniel Mevit · Made by <a href="https://damt.xyz" target="_blank" rel="noopener noreferrer">damt.xyz<span class="sr-only"> (opens in a new tab)</span></a></p>
+        <p>© {year} damt.xyz</p>
         <div class="stamp" aria-hidden="true">
           <svg class="barcode" viewBox={`0 0 ${barX} 14`} preserveAspectRatio="none">{bars.map((b) => <rect x={b.x} y="0" width={b.w} height="14" />)}</svg>
           <span>build {version} · published {builtOn}</span>
