@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Unio — Copyright (C) 2026 Daniel Mitev
-# Public attribution: Daniel Mevit (@danielmevit)
-# Original project: https://github.com/danielmevit/unio
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# Original project: https://github.com/damt-xyz/unio
 # SPDX-License-Identifier: Apache-2.0
 # See LICENSE and NOTICE for attribution and warranty terms.
 # See LICENSE and NOTICE; distributed without warranty.
@@ -191,7 +190,7 @@ grep -Fq 'Unio — Your AIs, in sync.' "$BRAND_SANDBOX/help"
 for phrase in 'unio result <w> <task>' 'unio handoff <w> <task>' \
     'unio agents [--json]' '2 INCOMPLETE' 'VERDICT: REQUEST-CHANGES' \
     'NOT a backup' 'Python 3 (standard library only)' 'trusted_host' 'skip-worktree' \
-    'unio license' 'Daniel Mitev' 'Daniel Mevit (@danielmevit)' 'No warranty.'; do
+    'unio license' 'damt.xyz and contributors' 'No warranty.'; do
   grep -Fq -- "$phrase" "$BRAND_SANDBOX/help" || fail "help no longer mentions: $phrase"
 done
 unio license > "$BRAND_SANDBOX/entry-license"

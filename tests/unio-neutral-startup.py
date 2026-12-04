@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Test neutral fresh-start lead instructions, tier terminology, and custom role preservation."""
 import os
@@ -100,9 +100,9 @@ def test_neutral_fresh_install_and_tiers():
         protocol_tpl = conf_dir / 'templates' / 'PROTOCOL.md'
         check('PROTOCOL template installed', protocol_tpl.is_file())
         check('legal copyright attribution retained in PROTOCOL.md',
-              'Daniel Mitev' in protocol_tpl.read_text(encoding='utf-8'))
+              'damt.xyz and contributors' in protocol_tpl.read_text(encoding='utf-8'))
         check('legal copyright attribution retained in installer header',
-              'Daniel Mitev' in INSTALLER.read_text(encoding='utf-8'))
+              'damt.xyz and contributors' in INSTALLER.read_text(encoding='utf-8'))
 
 
 def test_unsafe_target_refusal():
