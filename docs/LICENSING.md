@@ -1,7 +1,6 @@
 # Unio licensing
 
-Copyright 2026 Daniel Mitev. Public attribution: **Daniel Mevit
-(@danielmevit)**. Original project:
+Copyright 2026 damt.xyz and contributors. Original project:
 [damt-xyz/unio](https://github.com/damt-xyz/unio).
 
 This repository uses the **Apache License, Version 2.0** (`Apache-2.0`).

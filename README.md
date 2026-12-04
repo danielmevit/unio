@@ -101,4 +101,4 @@ Unio is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`)
 use a distinct name and logo for forks. Using Unio to build an independent project does not place that project under
 Unio's license. The software comes without warranty, and liability limits apply subject to applicable law.
 
-Copyright 2026 Daniel Mitev, publicly Daniel Mevit (@danielmevit). Made by [damt.xyz](https://damt.xyz).
+Copyright © 2026 [damt.xyz](https://damt.xyz) and contributors. The license covers the code; it doesn't cover the Unio and damt.xyz names and logos (Apache-2.0, section 6), so forks should use their own.
