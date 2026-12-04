@@ -52561,7 +52561,7 @@ switches
   unio readiness [--project PATH] refresh claude
                                      explicit non-generating auth metadata check
   unio version                  installed version + config path
-  unio license                  original credit and full AGPLv3 terms
+  unio license                  credit and the full Apache-2.0 terms
 
 work policy (native per-group slots; workflow_enforcement=native_workflows)
   unio mode [fast|balanced|thorough]
@@ -52627,7 +52627,7 @@ Env: UNIO_TIMEOUT (3600s)  UNIO_VERIFY_TIMEOUT (900s)
      UNIO_AUTO_SYNC=1 (fast-forward a stale worker onto base before a run)
 
 Copyright (C) 2026 damt.xyz and contributors.
-License: AGPL-3.0-only; you may redistribute under its terms. No warranty.
+License: Apache-2.0; you may redistribute under its terms. No warranty.
 Run 'unio license' for the full license and original-project notice.
 HELP
   # Plain `unio` (help) is also a human entry point: one read-only

@@ -34,6 +34,9 @@ const builtOn = new Date().toISOString().slice(0, 10).split("-").reverse().join(
     <meta name="theme-color" content="#1c1c1c" />
     <link rel="canonical" href={url} />
     <link rel="icon" href={`${base}/favicon.svg`} type="image/svg+xml" />
+    <link rel="icon" href={`${base}/favicon.ico`} sizes="32x32" />
+    <link rel="apple-touch-icon" sizes="180x180" href={`${base}/apple-touch-icon.png`} />
+    <link rel="manifest" href={`${base}/site.webmanifest`} />
     <meta property="og:type" content="website" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
@@ -85,7 +88,7 @@ const builtOn = new Date().toISOString().slice(0, 10).split("-").reverse().join(
 
     <footer class="foot-hud">
       <div class="wrap foot-inner">
-        <p>© {year} damt.xyz</p>
+        <p>© {year} <a href="https://damt.xyz" target="_blank" rel="noopener noreferrer">damt.xyz</a></p>
         <div class="stamp" aria-hidden="true"><span>build {version} · published {builtOn}</span></div>
         <nav class="tabs" aria-label="Project links">
           <a class="tab" href={repo} target="_blank" rel="noopener noreferrer">GitHub<span class="sr-only"> (opens in a new tab)</span></a>

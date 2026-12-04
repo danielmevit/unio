@@ -186,7 +186,7 @@ refusal before observation, assets and unavailable responses.
 
 Copyright (C) 2026 damt.xyz and contributors.
 Original: [Unio](https://github.com/damt-xyz/unio).
-AGPL-3.0-only; see LICENSE and NOTICE for attribution/origin terms. No warranty.
+Apache-2.0; see LICENSE and NOTICE for attribution/origin terms. No warranty.
 
 ## Manual plan-draft foundation
 

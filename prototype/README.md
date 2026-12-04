@@ -67,5 +67,5 @@ The read-only local bridge and real provider handoff remain later milestones.
 
 Copyright (C) 2026 damt.xyz and contributors.
 Original: [Unio](https://github.com/damt-xyz/unio).
-AGPL-3.0-only; see the repository's LICENSE and NOTICE for full terms and
+Apache-2.0; see the repository's LICENSE and NOTICE for full terms and
 attribution/origin requirements. Distributed without warranty.

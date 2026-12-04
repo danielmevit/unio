@@ -1,7 +1,7 @@
 // Unio — Copyright (C) 2026 damt.xyz and contributors
 // Original project: https://github.com/damt-xyz/unio
 // SPDX-License-Identifier: Apache-2.0
-// Additional attribution/origin terms: NOTICE (AGPLv3 sections 7(b), 7(c)).
+// Attribution: see NOTICE.
 // See LICENSE and NOTICE; distributed without warranty.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");

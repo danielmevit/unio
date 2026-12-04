@@ -261,6 +261,9 @@ const faqs = [
     <meta name="theme-color" content="#1c1c1c" />
     <link rel="canonical" href={site} />
     <link rel="icon" href={`${base}/favicon.svg`} type="image/svg+xml" />
+    <link rel="icon" href={`${base}/favicon.ico`} sizes="32x32" />
+    <link rel="apple-touch-icon" sizes="180x180" href={`${base}/apple-touch-icon.png`} />
+    <link rel="manifest" href={`${base}/site.webmanifest`} />
     <link
       rel="alternate"
       type="text/plain"
@@ -490,7 +493,7 @@ const faqs = [
 
     <footer class="foot-hud">
       <div class="wrap foot-inner">
-        <p>© {year} damt.xyz</p>
+        <p>© {year} <a href="https://damt.xyz" target="_blank" rel="noopener noreferrer">damt.xyz</a></p>
         <div class="stamp" aria-hidden="true">
           <svg class="barcode" viewBox={`0 0 ${barX} 14`} preserveAspectRatio="none">{bars.map((b) => <rect x={b.x} y="0" width={b.w} height="14" />)}</svg>
           <span>build {version} · published {builtOn}</span>
