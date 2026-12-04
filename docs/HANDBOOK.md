@@ -445,7 +445,7 @@ fifteen seconds, and it exits red if the machinery broke.
 It's a normal project of yours: new features = new task cycles through
 its foreman (backlog: multi-project scan, HTML output, bench watching);
 code updates on another machine = `git clone`/`git pull` from
-github.com/danielmevit/myapp. No dependencies to maintain — standard
+github.com/your-name/myapp. No dependencies to maintain — standard
 library only, by design.
 
 ### Backups, standing policy
