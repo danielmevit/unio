@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Optional Vibe worker (legacy 2.26.1 overlay, modern 3.1.1+ explicit contract). No dependency installation."""
 import argparse

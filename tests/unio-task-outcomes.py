@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Declared metadata and mock-only native outcome contracts. No provider calls."""
 import hashlib

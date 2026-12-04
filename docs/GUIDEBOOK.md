@@ -208,7 +208,7 @@ untouched and tells you so.
 
 ### 4.2 Install Unio itself
 
-From your clone of [Unio](https://github.com/danielmevit/unio)
+From your clone of [Unio](https://github.com/damt-xyz/unio)
 (historically named Frugal Flock and `agentteam-docs`):
 
 ```text
@@ -1053,7 +1053,7 @@ to be renamed. The legacy local workspace path
 `/mnt/d/Vibe Coding/_vm/frugal-flock` stays intact to preserve worktree links.
 
 ```text
-$ git remote set-url origin https://github.com/danielmevit/unio.git
+$ git remote set-url origin https://github.com/damt-xyz/unio.git
 $ git pull --ff-only
 $ bash unio-install.sh     # never touches your agents.conf
 $ unio selftest            # mock-agent checks, zero quota

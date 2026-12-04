@@ -18,9 +18,9 @@ The current baseline is main `2263931` and published/installed v0.5.3.
 
 Progress after this audit, 2026-10-08: the owner approved functionality first
 and deferred UI work and optimization. Automatic native-run saving is now
-[accepted in main](https://github.com/danielmevit/unio/commit/01be5a5eb5ef8e314060b7362423d0c47138a6a0),
+[accepted in main](https://github.com/damt-xyz/unio/commit/01be5a5eb5ef8e314060b7362423d0c47138a6a0),
 with baseline, changed periodic and final captures, exact recovery and bounded
-cancellation cleanup. [One authorized continuation](https://github.com/danielmevit/unio/commit/940d0dd35dd377c4c7423c88906ea0ae600d899c)
+cancellation cleanup. [One authorized continuation](https://github.com/damt-xyz/unio/commit/940d0dd35dd377c4c7423c88906ea0ae600d899c)
 is now accepted too: explicit restore, separate new-task authority and durable
 replay protection. The first [lead cooldown runtime](../LEAD-COOLDOWN.md) is now
 accepted in source, with offline lifecycle checks, an actual read-only quota

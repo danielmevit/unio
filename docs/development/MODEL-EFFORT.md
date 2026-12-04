@@ -36,7 +36,7 @@ availability. Run the native `agy models` metadata command before selecting
 an exact route, and use the advertised selector rather than inventing a mapping
 from generic CLI effort options. Do not replay a failed frozen task automatically.
 
-The [dated readiness evidence](https://github.com/danielmevit/unio/blob/main/docs/development/WORKER-READINESS-2026-10-13.md)
+The [dated readiness evidence](https://github.com/damt-xyz/unio/blob/main/docs/development/WORKER-READINESS-2026-10-13.md)
 also distinguishes OpenCode Go usage limits from free-model access, deprecation
 and availability errors. Catalog presence, a successful tiny answer, and a
 remaining-allowance reading establish different facts. None proves effective
@@ -44,7 +44,7 @@ model identity or a quality ranking. CodeGraph improvements remain deferred.
 
 ## Select review, effort and concurrency separately
 
-Read the [Low / Medium / Max reasoning profiles](https://github.com/danielmevit/unio/blob/main/docs/ai/REASONING-PROFILES.md)
+Read the [Low / Medium / Max reasoning profiles](https://github.com/damt-xyz/unio/blob/main/docs/ai/REASONING-PROFILES.md)
 (or installed `templates/REASONING-PROFILES.md`) at startup. New-project prompts
 provide explicit effort and coordination-tier fields. Any effort profile
 can accompany Fast, Balanced or Thorough. The owner can switch any axis for
@@ -120,7 +120,7 @@ come from `opencode models opencode-go --verbose` and
 | Antigravity / `claude-opus-4-6-thinking` | Native catalog lists the Thinking model; `--effort high` was rejected before inference on2026-10-07 | Exact model default; omit `--effort` | Effective reasoning level remains Unknown. This route is separate from Claude Code Opus5.5 and does not expose its effort scale. |
 | Grok / `grok-4.7` | low, medium, high, xhigh; installed Grok Build uses `--reasoning-effort` / `--effort` | high; medium for routine work | xhigh is the highest documented level. No documented max on this model. |
 | Copilot Free / `auto --auto-tier balance` | Balance is routing; this Auto route rejects explicit effort flags | Omit effort; effective effort Unknown | Native1.0.95 rejected an explicit medium flag before a response. Do not equate Balance with high/xhigh or a fixed model/lab. No max/ultra or local/BYOK fallback. See [Copilot setup](../integrations/GITHUB-COPILOT.md). |
-| Perplexity Pro / `glm_5_3_thinking`, `kimik3thinking` | Thinking identifiers only in the pinned connector; no graduated effort control | Explicit Thinking route | No high/xhigh setting; do not map Thinking to max. Effective reasoning depth stays Unknown. See the [matched field trials](https://github.com/danielmevit/unio/blob/main/docs/development/PERPLEXITY-FIELD-TRIALS-2026-10-10.md). |
+| Perplexity Pro / `glm_5_3_thinking`, `kimik3thinking` | Thinking identifiers only in the pinned connector; no graduated effort control | Explicit Thinking route | No high/xhigh setting; do not map Thinking to max. Effective reasoning depth stays Unknown. See the [matched field trials](https://github.com/damt-xyz/unio/blob/main/docs/development/PERPLEXITY-FIELD-TRIALS-2026-10-10.md). |
 | GLM / `opencode-go/glm-5.3` | Installed variants: low, high, max; `reasoningEffort` | high, the middle of this scale | Stay at high; max is forbidden. No medium/xhigh variant. Native Z.ai default is max, so pin high rather than omit it. |
 | DeepSeek / `opencode-go/deepseek-v4-pro` | Installed variants: high, max; `reasoningEffort` | high | Stay at high; max is forbidden. Direct DeepSeek also documents low, but this installed route does not expose a low variant. Direct API xhigh maps to high, so it is not an escalation. |
 | Kimi / `opencode-go/kimi-k3` | Installed variant: max only; `reasoningEffort` | No eligible setting verified under the no-max policy | Only max is catalogued: choose another eligible route rather than silently inherit it. Do not manufacture high. Moonshot's direct K3 API offers low/high/max, but that is a different route. Prefer an already configured adjustable agent when budget control matters. |

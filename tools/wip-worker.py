@@ -1,4 +1,4 @@
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Bounded WIP extension embedded in the native safe-save namespace.
 

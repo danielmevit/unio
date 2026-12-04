@@ -1,6 +1,6 @@
 # Try Unio on a new project
 
-[Unio on GitHub](https://github.com/danielmevit/unio)
+[Unio on GitHub](https://github.com/damt-xyz/unio)
 
 Two basic prompts for starting Unio on a **different project**: one for a
 single AI subscription, one for several. Paste one into your AI coding CLI,

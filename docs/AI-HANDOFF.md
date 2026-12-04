@@ -33,7 +33,7 @@ universal automatic requirement of the tool or a guarantee of correctness.
 
 ## Historical baseline (2026-10-05)
 
-- Public repository: https://github.com/danielmevit/unio
+- Public repository: https://github.com/damt-xyz/unio
 - Published implementation/README baseline: `f962b6a`. Read the latest main
   for this handoff and the research documents added afterward.
 - Product: Unio. Tagline: Your AIs, in sync.

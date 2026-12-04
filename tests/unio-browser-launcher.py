@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Standalone browser packaging and real HTTP startup; no live AI calls."""
 from contextlib import contextmanager

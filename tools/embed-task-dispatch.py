@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Embed the explicit task-dispatch helper byte-identically."""
 from pathlib import Path

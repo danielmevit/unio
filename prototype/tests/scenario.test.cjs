@@ -1,6 +1,5 @@
-// Unio — Copyright (C) 2026 Daniel Mitev
-// Public attribution: Daniel Mevit (@danielmevit)
-// Original project: https://github.com/danielmevit/unio
+// Unio — Copyright (C) 2026 damt.xyz and contributors
+// Original project: https://github.com/damt-xyz/unio
 // SPDX-License-Identifier: Apache-2.0
 // Additional attribution/origin terms: NOTICE (AGPLv3 sections 7(b), 7(c)).
 // See LICENSE and NOTICE; distributed without warranty.

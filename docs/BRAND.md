@@ -52,7 +52,7 @@ and no config override is supplied, installation copies the legacy
 `~/.config/agentteam` folder once, leaving the old folder untouched.
 Old command aliases and environment names are removed; update automation.
 Project coordination layouts and evidence schemas stay the same. The canonical repository is now
-[danielmevit/unio](https://github.com/danielmevit/unio),
+[danielmevit/unio](https://github.com/damt-xyz/unio),
 renamed in place from the historical `agentteam-docs` and `frugal-flock` repositories with its history retained. Existing
 local directories need not be renamed; keeping them avoids breaking
 worktree paths (for example, the legacy local path `/mnt/d/Vibe Coding/_vm/frugal-flock` stays intact). Point their Git remote at the new URL.

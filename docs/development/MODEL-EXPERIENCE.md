@@ -1,7 +1,7 @@
 # Model experience from real project work
 
 Owner-approved feature direction, 2026-10-07. The first bounded CLI slice
-shipped in **[0.5.12](https://github.com/danielmevit/unio/releases/tag/v0.5.12)**, under the
+shipped in **[0.5.12](https://github.com/damt-xyz/unio/releases/tag/v0.5.12)**, under the
 [frozen contract](MODEL-EXPERIENCE-CONTRACT.md): explicit final assessments tied
 to native task revisions, local task-specific evidence and conditional advice
 using the existing fleet observation. It is published and installed; the complete

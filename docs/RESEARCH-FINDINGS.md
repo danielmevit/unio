@@ -27,7 +27,7 @@ separate reusable documents. They are now linked below.
 ## Current state
 
 The repository is public at
-[danielmevit/unio](https://github.com/danielmevit/unio),
+[danielmevit/unio](https://github.com/damt-xyz/unio),
 renamed in place from the historical `agentteam-docs`, then Frugal Flock. The reviewed published baseline
 is `f962b6a`; this handoff adds documentation on top. Existing commit
 history was preserved and completed implementation work was merged into

@@ -22,7 +22,7 @@ verification passed. Those facts did not establish feature completion:
 the original audit needed a dedicated test correction, and the effort
 prototype could only report unsupported/refuse requests. Original outcomes
 remain separately recorded. The two accepted milestones ship together in
-[v0.5.16](https://github.com/danielmevit/unio/releases/tag/v0.5.16); the
+[v0.5.16](https://github.com/damt-xyz/unio/releases/tag/v0.5.16); the
 incomplete effort prototype stays on its development branch.
 
 Saving retains complete content validation and both observations while doing

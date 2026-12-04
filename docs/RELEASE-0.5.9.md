@@ -41,4 +41,4 @@ This release does not add phone pairing or automatic acting-lead handover.
 Save-retention reliability and supported worker readiness are the next functional
 milestones. Existing experimental lead cooldown behavior is unchanged.
 
-[Release and downloads](https://github.com/danielmevit/unio/releases/tag/v0.5.9).
+[Release and downloads](https://github.com/damt-xyz/unio/releases/tag/v0.5.9).

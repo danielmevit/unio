@@ -106,5 +106,5 @@ This is a rule for the lead, carried by startup instructions and installed
 templates. The runner does not automatically diagnose model struggles,
 switch models or turn worker output into policy. Native scope, workflow
 locks, STOP, receipts and acceptance checks still apply. See the
-[task-fit scoreboard](https://github.com/danielmevit/unio/blob/main/docs/development/MODEL-SCOREBOARD.md)
-and [work modes](https://github.com/danielmevit/unio/blob/main/docs/WORK-MODES.md).
+[task-fit scoreboard](https://github.com/damt-xyz/unio/blob/main/docs/development/MODEL-SCOREBOARD.md)
+and [work modes](https://github.com/damt-xyz/unio/blob/main/docs/WORK-MODES.md).

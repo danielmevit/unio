@@ -1,6 +1,6 @@
 # Unio 0.5.25 — checkpoint lookup and worker-effort clarity
 
-[Official v0.5.25](https://github.com/danielmevit/unio/releases/tag/v0.5.25)
+[Official v0.5.25](https://github.com/damt-xyz/unio/releases/tag/v0.5.25)
 was published and installed on 2026-10-26. Both runtime components
 and the mechanical release preparation passed independent review and lead
 assessment. The one combined quality gate passed (actual exit 0). The installed

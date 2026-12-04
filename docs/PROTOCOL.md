@@ -1,8 +1,8 @@
 # Unio Protocol — system specification for AI agents
 
 <!--
-Unio — Copyright (C) 2026 Daniel Mitev
-Original project: https://github.com/danielmevit/unio
+Unio — Copyright (C) 2026 damt.xyz and contributors
+Original project: https://github.com/damt-xyz/unio
 -->
 
 Audience: AI agents (lead or worker) operating inside a Unio project.

@@ -2,7 +2,7 @@
 
 Unio 0.5.5 packages the browser launcher and makes the interactive work map easier to follow.
 
-[Official release and downloads](https://github.com/danielmevit/unio/releases/tag/v0.5.5).
+[Official release and downloads](https://github.com/damt-xyz/unio/releases/tag/v0.5.5).
 
 The browser launcher is now packaged and natively available. Run `unio browser --help` to see explicit startup options for manual execution. You can use `--open-browser` to launch the read-only preview in your default browser, or `--enable-execution`, `--enable-plan-drafts`, and other grants to authorize explicit capabilities. The launcher discovers the workspace safely without manual Python paths.
 

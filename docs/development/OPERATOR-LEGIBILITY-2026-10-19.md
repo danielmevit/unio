@@ -12,7 +12,7 @@ Two independent blind correction-delta reviews approved81a3f40: Antigravity/agy1
 Gemini3.8Flash HIGH and ChatGPT/Codex GPT-6.1 Sol LOW, each with Source0, native0
 and artifact verification0. The lead inspected the actual corrections and
 findings. The versioned full gate81a3f40 passed0 on2026-10-19,18:08:56UTC+02,
-in2225.171seconds. The complete batch shipped in [v0.5.22](https://github.com/danielmevit/unio/releases/tag/v0.5.22)
+in2225.171seconds. The complete batch shipped in [v0.5.22](https://github.com/damt-xyz/unio/releases/tag/v0.5.22)
 on2026-10-19. Artifact and upgrade/rollback checks passed, installation preceded
 publication, and all six official downloads matched their hashes.
 New receipt fields are additive; legacy tasks and route command shapes remain.

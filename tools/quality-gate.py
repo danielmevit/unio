@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# Public attribution: Daniel Mevit (@danielmevit)
-# Original project: https://github.com/danielmevit/unio
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# Original project: https://github.com/damt-xyz/unio
 # SPDX-License-Identifier: Apache-2.0
 # See LICENSE and NOTICE for attribution and warranty terms.
 # See LICENSE and NOTICE; distributed without warranty.

@@ -320,7 +320,7 @@ separate rather than becoming a universal model ranking.
 
 ## Readiness and findings implementation — 2026-10-13
 
-Read the [dated route checks](https://github.com/danielmevit/unio/blob/main/docs/development/WORKER-READINESS-2026-10-13.md)
+Read the [dated route checks](https://github.com/damt-xyz/unio/blob/main/docs/development/WORKER-READINESS-2026-10-13.md)
 before using an older availability observation. Twenty tiny native diagnostics
 returned fourteen exact responses. Mistral subscription / Vibe 2.26.1 / GLM
 5.3 high and Medium 3.5 high responded; Perplexity Pro / pinned web adapter
@@ -367,7 +367,7 @@ boundaries/parents and 7 selected call links. This supports checked, bounded
 parser assistance; it does not establish universal Bash support or default
 Unio adoption. No extra AI review/replacement or retry ran. Effective identity,
 effort and remaining allowance are Unknown. See the
-[full findings](https://github.com/danielmevit/unio/blob/main/docs/development/CODEGRAPH-BASH-EVALUATION-2026-10-12.md).
+[full findings](https://github.com/damt-xyz/unio/blob/main/docs/development/CODEGRAPH-BASH-EVALUATION-2026-10-12.md).
 
 ## CodeGraph experiment and fresh route checks — 2026-10-12
 
@@ -393,7 +393,7 @@ forced a maximum-steps response: connectivity established, clean task completion
 not established. Do not reuse that cap for real tasks. Perplexity was not needed
 or freshly tested. Effective model/effort and remaining allowance stay Unknown;
 past failures and new availability observations remain separate.
-See the [bounded findings](https://github.com/danielmevit/unio/blob/main/docs/development/CODEGRAPH-BASH-EVALUATION-2026-10-12.md).
+See the [bounded findings](https://github.com/damt-xyz/unio/blob/main/docs/development/CODEGRAPH-BASH-EVALUATION-2026-10-12.md).
 
 ## Matching protocol names — 2026-10-12
 
@@ -499,7 +499,7 @@ are selected checked cases, not every task in the ledger or a controlled model
 comparison. Counts describe only the named examples. Different scopes, routes
 and efforts limit comparison. Model-specific automatic aggregation and routing
 remain planned in the
-[model-experience feature](https://github.com/danielmevit/unio/blob/main/docs/development/MODEL-EXPERIENCE.md).
+[model-experience feature](https://github.com/damt-xyz/unio/blob/main/docs/development/MODEL-EXPERIENCE.md).
 
 ## What to delegate where
 
@@ -515,9 +515,9 @@ remain planned in the
 These are routing defaults, not permanent model classes or benchmark scores.
 The project can override them with newer checked evidence. Free models remain
 supporting workers only. Exact controls and routes are in
-[model effort](https://github.com/danielmevit/unio/blob/main/docs/development/MODEL-EFFORT.md),
-[model roles](https://github.com/danielmevit/unio/blob/main/docs/ai/MODEL-ROLES.md)
-and the [free inventory](https://github.com/danielmevit/unio/blob/main/docs/FREE-MODELS.md).
+[model effort](https://github.com/damt-xyz/unio/blob/main/docs/development/MODEL-EFFORT.md),
+[model roles](https://github.com/damt-xyz/unio/blob/main/docs/ai/MODEL-ROLES.md)
+and the [free inventory](https://github.com/damt-xyz/unio/blob/main/docs/FREE-MODELS.md).
 
 ## Copilot Free / Auto Balance platform-plan draft — 2026-10-11
 
@@ -560,7 +560,7 @@ Local/BYOK routes are excluded. See [Copilot setup](../integrations/GITHUB-COPIL
 
 ## Matched Perplexity scenarios — 2026-10-10
 
-The [four-scenario field report](https://github.com/danielmevit/unio/blob/main/docs/development/PERPLEXITY-FIELD-TRIALS-2026-10-10.md) records
+The [four-scenario field report](https://github.com/damt-xyz/unio/blob/main/docs/development/PERPLEXITY-FIELD-TRIALS-2026-10-10.md) records
 identical debugging, archived security, code and integration-planning tasks for
 GLM 5.3 Thinking and Kimi K3 Thinking. Both planners passed 16 independent
 checks, and both generated two faulty test fixtures. Their reproduced security
@@ -704,14 +704,14 @@ models remain untested for these task types until checked project work supplies
 evidence; a catalog entry or a model name establishes no quality score.
 
 Public candidate anchors include the
-[queue repair](https://github.com/danielmevit/unio/commit/ec256d1f39a330ac3ea92b5e5367412ffc9d96e2),
-[Codex timeout repair](https://github.com/danielmevit/unio/commit/c5957063bffe35ffcce68e1cd8d40b2d814370f9),
-[Gemini launch observation](https://github.com/danielmevit/unio/commit/7fed7cd7f811f246b891e862139d3497ae75f878),
-[accepted UI correction](https://github.com/danielmevit/unio/pull/3)
-and the [saving work and subsequent lead corrections](https://github.com/danielmevit/unio/pull/4).
-The [cooldown contract and lead corrections](https://github.com/danielmevit/unio/commit/9382dcaa3d7846de3193ceac0775a65d4174de4f)
+[queue repair](https://github.com/damt-xyz/unio/commit/ec256d1f39a330ac3ea92b5e5367412ffc9d96e2),
+[Codex timeout repair](https://github.com/damt-xyz/unio/commit/c5957063bffe35ffcce68e1cd8d40b2d814370f9),
+[Gemini launch observation](https://github.com/damt-xyz/unio/commit/7fed7cd7f811f246b891e862139d3497ae75f878),
+[accepted UI correction](https://github.com/damt-xyz/unio/pull/3)
+and the [saving work and subsequent lead corrections](https://github.com/damt-xyz/unio/pull/4).
+The [cooldown contract and lead corrections](https://github.com/damt-xyz/unio/commit/9382dcaa3d7846de3193ceac0775a65d4174de4f)
 preserve the later design outcome. The
-[accepted cooldown runtime](https://github.com/danielmevit/unio/commit/df716a56231d73a8af35be2c615c8e136056f525)
+[accepted cooldown runtime](https://github.com/damt-xyz/unio/commit/df716a56231d73a8af35be2c615c8e136056f525)
 records the subsequent implementation.
 The free inventory records the routine assessments. Original tasks, process
 results, verification, reviews and exact revisions stay in private workspace
@@ -778,7 +778,7 @@ final result. Update pending cases when their run and review actually finish.
 Before each assignment, use relevant accepted examples and rework burden,
 current availability, account grouping and owner preferences together. State
 why the worker fits. Follow
-[worker → replacement → lead takeover](https://github.com/danielmevit/unio/blob/main/docs/ai/LEAD-ESCALATION.md)
+[worker → replacement → lead takeover](https://github.com/damt-xyz/unio/blob/main/docs/ai/LEAD-ESCALATION.md)
 when progress stops. Do not run extra benchmark or reviewer fleets merely to
 populate this guide, and do not reset unsuccessful task history with a new ID.
 

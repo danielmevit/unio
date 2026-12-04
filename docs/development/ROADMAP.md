@@ -128,7 +128,7 @@ The owner authorized 0.5.25 delivery on 2026-10-26. Later release publication
 still requires its own authorization.
 
 
-Current delivery,2026-10-19: [v0.5.22](https://github.com/danielmevit/unio/releases/tag/v0.5.22)
+Current delivery,2026-10-19: [v0.5.22](https://github.com/damt-xyz/unio/releases/tag/v0.5.22)
 is published and installed. All seven operator-reliability improvements passed
 independent code reviews, the complete gate and artifact/upgrade/install/download
 checks. Next: resume the preserved managed live-session candidate and lead
@@ -137,7 +137,7 @@ includes [app-managed trial expiry](WINDOWS-TRIALS.md), staged localization and
 planned Store/winget distribution. Version numbers after22 remain provisional.
 
 
-Current update, 2026-10-17: [v0.5.21](https://github.com/danielmevit/unio/releases/tag/v0.5.21)
+Current update, 2026-10-17: [v0.5.21](https://github.com/damt-xyz/unio/releases/tag/v0.5.21)
 adds a bounded scheduler for finite approved batches. It is published and installed,
 with two independent current-code reviews, the full gate and download verification.
 Next: managed CLI session ownership and continuity; then session-scoped phone access,
@@ -156,7 +156,7 @@ is claimed shipped.
 
 Your AIs, in sync.
 
-Previous update, 2026-10-16: [v0.5.20](https://github.com/danielmevit/unio/releases/tag/v0.5.20)
+Previous update, 2026-10-16: [v0.5.20](https://github.com/damt-xyz/unio/releases/tag/v0.5.20)
 is published and installed. It adds shared-lead allowance consent, optional
 failed-work WIP commits, plain supported stop reasons and opt-in push policy.
 Code, independent assessments and the complete quality gate passed. Delivery
@@ -393,7 +393,7 @@ are accepted in source for v0.5.4.
 
 | Order | Milestone | Intended result | Status |
 | --- | --- | --- | --- |
-| First | v0.5.3: browser-to-worker workflow | Prepare and approve a task, start a worker once, inspect results and reviews, and accept the exact verified changes. Add actual worker output and console access as described in the [worker progress contract](../WORKER-PROGRESS.md). | [Delivered in v0.5.3](https://github.com/danielmevit/unio/releases/tag/v0.5.3), including UI, output/files, the real worker journey and release checks. |
+| First | v0.5.3: browser-to-worker workflow | Prepare and approve a task, start a worker once, inspect results and reviews, and accept the exact verified changes. Add actual worker output and console access as described in the [worker progress contract](../WORKER-PROGRESS.md). | [Delivered in v0.5.3](https://github.com/damt-xyz/unio/releases/tag/v0.5.3), including UI, output/files, the real worker journey and release checks. |
 | Next | v0.5.4: recoverable continuation | Save recoverable work during runs and on failure, then let an owner-enabled supervisor restart the lead CLI after its allowance cooldown using the saved handoff. | Saving, one authorized continuation and the first supported lead cooldown runtime accepted in source. Dark theme/responsive work map and observer budget correction are also in source. Real subscription-limit restart acceptance and combined release checks remain. |
 
 The v0.5.4 scope now includes [automatic work saving](../WORK-SAVING.md),
@@ -487,7 +487,7 @@ candidate SHA, evidence, blockers, active workers and one next task.
 All project-owned work stays inside `/mnt/d/Vibe Coding/_vm/frugal-flock`.
 The main checkout is its `repo/` folder; workers use `wt/NAME/`.
 Follow [the standing workspace rules](WORKSPACE-RULES.md).
-Current delivery checkpoint (2026-10-08): [v0.5.3](https://github.com/danielmevit/unio/releases/tag/v0.5.3)
+Current delivery checkpoint (2026-10-08): [v0.5.3](https://github.com/damt-xyz/unio/releases/tag/v0.5.3)
 is published and installed from exact gated source `ae61bf3d11ff`. It includes
 the browser workflow, worker output/files and native work modes and tiers.
 The earlier 0.5.0, 0.5.1 and 0.5.2 releases remain available. Next is work
@@ -537,7 +537,7 @@ is preserved as an earlier checkpoint.
   [frugal-flock](https://github.com/danielmevit/frugal-flock). The rewritten
   README offers a beginner path, optional technical depth, and keywords.
 - On 2026-10-05, the owner approved the subsequent rename to
-  [Unio](https://github.com/danielmevit/unio); see [the rename contract](../RENAME-UNIO.md).
+  [Unio](https://github.com/damt-xyz/unio); see [the rename contract](../RENAME-UNIO.md).
 
 ## 1. M1 — finish quality before UX
 
@@ -710,7 +710,7 @@ contract for exact exit codes and regression cases.
 
 Current checkpoint (2026-10-08): queue approval, reservation and recovery
 shipped in v0.5.2. The complete browser milestone is now released as
-[v0.5.3](https://github.com/danielmevit/unio/releases/tag/v0.5.3), including execution service/API, UI, protected
+[v0.5.3](https://github.com/damt-xyz/unio/releases/tag/v0.5.3), including execution service/API, UI, protected
 output/files and the real funded browser demonstration. Release packaging
 and upgrade/rollback checks passed. See the [living prompt](continue-with-ai-prompt.md)
 for the next work-saving milestone. The foundation history below

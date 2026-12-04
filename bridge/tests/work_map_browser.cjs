@@ -1,5 +1,5 @@
-// Unio — Copyright (C) 2026 Daniel Mitev; Daniel Mevit (@danielmevit).
-// https://github.com/danielmevit/unio
+// Unio — Copyright (C) 2026 damt.xyz and contributors.
+// https://github.com/damt-xyz/unio
 // SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -871,8 +871,8 @@ sys.stdout.buffer.write((root/'coord'/'snapshot.json').read_bytes())
       })), 'controls remain within screen at ' + width);
     }
     assert.ok(!(await page.locator('footer').innerText()).includes('Daniel'));
-    assert.equal(await page.locator('footer a').nth(0).getAttribute('href'), 'https://github.com/danielmevit/unio');
-    assert.equal(await page.locator('footer a').nth(1).getAttribute('href'), 'https://github.com/danielmevit/unio/blob/main/LICENSE');
+    assert.equal(await page.locator('footer a').nth(0).getAttribute('href'), 'https://github.com/damt-xyz/unio');
+    assert.equal(await page.locator('footer a').nth(1).getAttribute('href'), 'https://github.com/damt-xyz/unio/blob/main/LICENSE');
     ok('same page adapts from 320 to 1920px, preserves selection and displays repository/license footer');
 
     const touchContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });

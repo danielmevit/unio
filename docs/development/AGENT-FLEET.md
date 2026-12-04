@@ -1,8 +1,8 @@
 # Assigning the Unio agent fleet
 
-Read this at lead startup alongside [routing](https://github.com/danielmevit/unio/blob/main/docs/development/LEAD-ROUTING.md),
-[effort](https://github.com/danielmevit/unio/blob/main/docs/development/MODEL-EFFORT.md), [roles](https://github.com/danielmevit/unio/blob/main/docs/ai/MODEL-ROLES.md) and the
-[task-fit scoreboard](https://github.com/danielmevit/unio/blob/main/docs/development/MODEL-SCOREBOARD.md). This is an assignment guide,
+Read this at lead startup alongside [routing](https://github.com/damt-xyz/unio/blob/main/docs/development/LEAD-ROUTING.md),
+[effort](https://github.com/damt-xyz/unio/blob/main/docs/development/MODEL-EFFORT.md), [roles](https://github.com/damt-xyz/unio/blob/main/docs/ai/MODEL-ROLES.md) and the
+[task-fit scoreboard](https://github.com/damt-xyz/unio/blob/main/docs/development/MODEL-SCOREBOARD.md). This is an assignment guide,
 not an automatic scheduler or proof that an account has allowance left.
 The account inventory below was checked on 2026-10-10. Current owner
 instructions and fresher observations take precedence.
@@ -117,7 +117,7 @@ These assignments use current owner preferences and completed Unio work,
 not advertised benchmark scores. Copilot's Free plan is an account tier;
 it does not establish the reasoning ability or identity of Auto's selected
 model. Start it on small work and widen its scope only with checked results
-and owner policy. The [free inventory](https://github.com/danielmevit/unio/blob/main/docs/FREE-MODELS.md) covers all eleven
+and owner policy. The [free inventory](https://github.com/damt-xyz/unio/blob/main/docs/FREE-MODELS.md) covers all eleven
 approved Zen candidates and exact routes; Exo still needs local eligibility.
 Keep local models unused on this machine under the owner's current rule.
 
@@ -139,7 +139,7 @@ jobs without first freezing their tasks and checking account slots.
 A research response or proposed patch is not a completed implementation.
 A capable implementation worker or the existing lead checks, applies and
 validates suitable proposals in its own worktree. Generated tests need
-independent scrutiny. The [matched Perplexity report](https://github.com/danielmevit/unio/blob/main/docs/development/PERPLEXITY-FIELD-TRIALS-2026-10-10.md)
+independent scrutiny. The [matched Perplexity report](https://github.com/damt-xyz/unio/blob/main/docs/development/PERPLEXITY-FIELD-TRIALS-2026-10-10.md)
 shows why successful delivery and test authorship are separate from correctness.
 
 ## Group by allowance, not by model name
@@ -192,11 +192,11 @@ consent and temporary coordination tier only as needed. No blind retry loops.
 
 ## Setup and evidence
 
-- [Optional integrations](https://github.com/danielmevit/unio/blob/main/docs/integrations/README.md): installed Vibe and
+- [Optional integrations](https://github.com/damt-xyz/unio/blob/main/docs/integrations/README.md): installed Vibe and
   Perplexity and Copilot adapters; Copilot is packaged starting in 0.5.9.
-- [Copilot Free / Balanced](https://github.com/danielmevit/unio/blob/main/docs/integrations/GITHUB-COPILOT.md): native route,
+- [Copilot Free / Balanced](https://github.com/damt-xyz/unio/blob/main/docs/integrations/GITHUB-COPILOT.md): native route,
   exclusions, private proposal receipts and current trial status.
-- [Capacity and freshness](https://github.com/danielmevit/unio/blob/main/docs/development/CAPACITY-READINGS.md): remaining allowance is
+- [Capacity and freshness](https://github.com/damt-xyz/unio/blob/main/docs/development/CAPACITY-READINGS.md): remaining allowance is
   Unknown unless a supported observation or dated owner reading supplies it.
-- [Model experience](https://github.com/danielmevit/unio/blob/main/docs/development/MODEL-EXPERIENCE.md): future automatic task-fit profiles;
+- [Model experience](https://github.com/damt-xyz/unio/blob/main/docs/development/MODEL-EXPERIENCE.md): future automatic task-fit profiles;
   the current guide and scoreboard are instructions, not runtime scoring.

@@ -5,7 +5,7 @@ and [Low / Medium / Max reasoning effort](ai/REASONING-PROFILES.md). Native mode
 and tier switches persist; reasoning effort currently guides the lead. Choose them deliberately; a larger subscription does
 not require a slower workflow, and a smaller one should not exhaust the lead.
 
-Available in [Unio 0.5.3](https://github.com/danielmevit/unio/releases/tag/v0.5.3): mode, tier, policy, lead and
+Available in [Unio 0.5.3](https://github.com/damt-xyz/unio/releases/tag/v0.5.3): mode, tier, policy, lead and
 account commands, persistence in `coord/work-policy.json`, visibility, worker
 instructions and native workflow admission. Policy reports
 `workflow_enforcement` as `native_workflows`.
@@ -34,7 +34,7 @@ required quality gate and the owner's authorization.
 
 Across Fast, Balanced and Thorough, a status or explanation question does not
 pause work: answer briefly and continue the authorized task in the same turn.
-Preserve a handoff before an unavoidable stop. See [lead continuity](https://github.com/danielmevit/unio/blob/main/docs/development/LEAD-ROUTING.md#answer-questions-and-continue-authorized-work).
+Preserve a handoff before an unavoidable stop. See [lead continuity](https://github.com/damt-xyz/unio/blob/main/docs/development/LEAD-ROUTING.md#answer-questions-and-continue-authorized-work).
 
 ## Choose a coordination budget
 

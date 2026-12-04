@@ -11,7 +11,7 @@ approved plans, task scope or invocation budget.
 
 ## Select review, effort and concurrency separately
 
-Read the [Low / Medium / Max reasoning profiles](https://github.com/danielmevit/unio/blob/main/docs/ai/REASONING-PROFILES.md)
+Read the [Low / Medium / Max reasoning profiles](https://github.com/damt-xyz/unio/blob/main/docs/ai/REASONING-PROFILES.md)
 (or installed `templates/REASONING-PROFILES.md`) at startup. New-project prompts
 provide explicit effort and coordination-tier fields. Any effort profile
 can accompany Fast, Balanced or Thorough. The owner can switch any axis for
@@ -304,7 +304,7 @@ exhaustion. Unknown effective identity, corrections and allowance stay unknown.
 Record before changing the worker revision or base: stale evidence is refused.
 Identical replay adds no sample; conflicting assessments are refused unchanged.
 This command is a local record, not a new review, human acceptance or dispatch.
-See the [frozen first-slice boundaries](https://github.com/danielmevit/unio/blob/main/docs/development/MODEL-EXPERIENCE-CONTRACT.md).
+See the [frozen first-slice boundaries](https://github.com/damt-xyz/unio/blob/main/docs/development/MODEL-EXPERIENCE-CONTRACT.md).
 
 ## Free supporting workers use their highest permitted effort
 

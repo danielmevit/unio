@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Remote role and ref policy guard for Git push operations.
 
@@ -579,8 +579,8 @@ def cli_install_guard(root, repo_dir=None):
             os.chmod(owner_backup, 0o755)
 
     hook_script = """#!/bin/sh
-# Unio — Copyright (C) 2026 Daniel Mitev
-# Original project: https://github.com/danielmevit/unio
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# Original project: https://github.com/damt-xyz/unio
 # unio guard — workers never push; owner pushes from repo/ with remote policy
 top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 if [ -f "$top/.unio-worker" ]; then

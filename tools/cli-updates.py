@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; additional terms: NOTICE.
 """Machine-level AI CLI version facts and explicit, manual-only updates.
 
@@ -82,7 +82,7 @@ from urllib.request import Request, urlopen
 
 SCHEMA_VERSION = 1
 SOURCE_LABEL = 'cli-updates'
-UA = 'unio-cli-updates/1 (+https://github.com/danielmevit/unio)'
+UA = 'unio-cli-updates/1 (+https://github.com/damt-xyz/unio)'
 VERSION_RE = re.compile(r'(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.]+)?)')
 DELETED_SUFFIX = ' (deleted)'
 # The cache is data, never a command: bytes are bounded BEFORE any read

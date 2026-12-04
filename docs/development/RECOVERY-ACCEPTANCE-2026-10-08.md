@@ -6,7 +6,7 @@ experimental: the genuine subscription-limit-to-restart cycle remains unverified
 
 ## Complete candidate verification — 2026-10-09
 
-The tested [v0.5.4 candidate at `5a839fc`](https://github.com/danielmevit/unio/commit/5a839fc69e942c694b12c926f3eecb076dff2ade)
+The tested [v0.5.4 candidate at `5a839fc`](https://github.com/damt-xyz/unio/commit/5a839fc69e942c694b12c926f3eecb076dff2ade)
 passed the complete `bash tools/quality-check.sh` against frozen base
 `3a56c444c6fe591f3dda1b84e92be0816baedb7b`. Native verification passed all
 three checks and its nine-path scope in 1,408.12 seconds. This includes the

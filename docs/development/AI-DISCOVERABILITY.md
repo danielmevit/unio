@@ -136,7 +136,7 @@ those services where the sitemap is. Recheck URLs if the site moves.
 - [ ] Publish working installation steps, a short real workflow, supported
   integrations and clear limitations. Distinguish shipped features from plans.
 - [ ] Keep the project name, tagline, homepage URL and release information
-  consistent between the website and [official repository](https://github.com/danielmevit/unio).
+  consistent between the website and [official repository](https://github.com/damt-xyz/unio).
   Link the website and repository to each other.
 - [ ] Give important documentation clear headings and crawlable links. When
   adding website pages, confirm they appear in the generated sitemap.

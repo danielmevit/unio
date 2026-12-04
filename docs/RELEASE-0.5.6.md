@@ -31,4 +31,4 @@ and a [local link audit](development/LINK-AUDIT-2026-10-09.md). Neither proves
 live provider readiness or validates external web links. Personal lead review
 corrected the workers' factual and extreme-input findings before publication.
 
-[Official release and downloads](https://github.com/danielmevit/unio/releases/tag/v0.5.6).
+[Official release and downloads](https://github.com/damt-xyz/unio/releases/tag/v0.5.6).

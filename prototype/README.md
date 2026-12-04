@@ -65,7 +65,7 @@ are theirs, and the difference between completion, checks and acceptance.
 A live one-worker flock dogfood task also requires fresh quota approval.
 The read-only local bridge and real provider handoff remain later milestones.
 
-Copyright (C) 2026 Daniel Mitev; public attribution Daniel Mevit
-(@danielmevit). Original: [Unio](https://github.com/danielmevit/unio).
+Copyright (C) 2026 damt.xyz and contributors.
+Original: [Unio](https://github.com/damt-xyz/unio).
 AGPL-3.0-only; see the repository's LICENSE and NOTICE for full terms and
 attribution/origin requirements. Distributed without warranty.

@@ -44,4 +44,4 @@ managed dashboard lifecycle, read-only limits API and real browser interaction.
 The release process runs the complete offline quality gate and isolated artifact
 installation/upgrade checks. Exact-source checksums accompany the assets.
 
-[Release and downloads](https://github.com/danielmevit/unio/releases/tag/v0.5.7).
+[Release and downloads](https://github.com/damt-xyz/unio/releases/tag/v0.5.7).

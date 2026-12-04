@@ -184,8 +184,8 @@ mobile layout and absence of external requests or browser errors. HTTP checks
 cover the fixed command/cache, invalid observations, method/path/Host/Origin
 refusal before observation, assets and unavailable responses.
 
-Copyright (C) 2026 Daniel Mitev; public attribution Daniel Mevit
-(@danielmevit). Original: [Unio](https://github.com/danielmevit/unio).
+Copyright (C) 2026 damt.xyz and contributors.
+Original: [Unio](https://github.com/damt-xyz/unio).
 AGPL-3.0-only; see LICENSE and NOTICE for attribution/origin terms. No warranty.
 
 ## Manual plan-draft foundation

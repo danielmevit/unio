@@ -1,6 +1,6 @@
 # Unio 0.5.4 — keep your work moving
 
-[Download Unio 0.5.4](https://github.com/danielmevit/unio/releases/tag/v0.5.4).
+[Download Unio 0.5.4](https://github.com/damt-xyz/unio/releases/tag/v0.5.4).
 This release delivers recovery saves, authorized continuation and the live
 work map. Its complete automated quality gate and installer upgrade/restore
 checks passed. Lead cooldown restart is experimental; a genuine subscription

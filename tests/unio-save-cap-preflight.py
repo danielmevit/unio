@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev; Daniel Mevit (@danielmevit).
+# Unio — Copyright (C) 2026 damt.xyz and contributors.
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Installed save capacity preflight, refusal-only boundary and zero body reads."""
 import collections

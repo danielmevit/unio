@@ -61,4 +61,4 @@ source `e0dd00b` differs only in its final README; runtime, tests and every othe
 tracked byte are identical. Exact packaged installation, 0.5.10 upgrade/rollback,
 local installation before publication and all six official download checks passed.
 
-[Release and downloads](https://github.com/danielmevit/unio/releases/tag/v0.5.11).
+[Release and downloads](https://github.com/damt-xyz/unio/releases/tag/v0.5.11).

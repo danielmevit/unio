@@ -20,7 +20,7 @@ preserved failures and live cooldown limitation](development/RECOVERY-ACCEPTANCE
 | Save retention with archival (`unio save usage`) | Included in the v0.5.10 release candidate; not included in v0.5.9 |
 | [Lead cooldown supervisor](LEAD-COOLDOWN.md) | Experimental, explicitly enabled in v0.5.4; genuine lead-limit-to-restart cycle unverified |
 
-Install the [official v0.5.9 release](https://github.com/danielmevit/unio/releases/tag/v0.5.9)
+Install the [official v0.5.9 release](https://github.com/damt-xyz/unio/releases/tag/v0.5.9)
 to use the existing saving commands. The archival and usage additions below
 require the next release. Check the installed version with `unio version`.
 

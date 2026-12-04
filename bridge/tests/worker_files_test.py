@@ -1,5 +1,5 @@
-# Unio — Copyright (C) 2026 Daniel Mitev; Daniel Mevit (@danielmevit)
-# https://github.com/danielmevit/unio
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# https://github.com/damt-xyz/unio
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty.
 import hashlib
 import http.client

@@ -50,4 +50,4 @@ Automatic saves on this development workspace encountered the existing project
 retention cap; save retention and mounted-filesystem overhead remain separate
 follow-up work. Commit important work early and inspect actual save outcomes.
 
-[Release and downloads](https://github.com/danielmevit/unio/releases/tag/v0.5.8).
+[Release and downloads](https://github.com/damt-xyz/unio/releases/tag/v0.5.8).
