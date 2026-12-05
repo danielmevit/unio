@@ -371,7 +371,7 @@ with tempfile.TemporaryDirectory(prefix='save-latest-lookup-') as directory:
             check(kind+' fallback once, no older success, no restored recheck',
                   fallback.call_count == 1 and discover.call_count == 1
                   and all(key == high for key, _ in seen))
-            check(kind+' validator mismatch reached', seen == [(high, False), (high, True)]
+            check(kind+' validator mismatch reached', seen == [(high, True)]
                   if kind == 'deep' else seen == [(high, False)])
 
     # Recheck changes also fall back once, outside its exception handler.
@@ -450,10 +450,145 @@ with tempfile.TemporaryDirectory(prefix='save-latest-lookup-') as directory:
                                      baseline=old_counts, corrected=fast_counts))
     print('COMPLETE WORK COUNTERS '+json.dumps(evidence, sort_keys=True), flush=True)
 
+    # Deterministic work evidence for the deep-path reuse fix (#17): the
+    # selected candidate is loaded exactly once, at the caller's depth, so a
+    # deep lookup never duplicates metadata validation. The suite counts the
+    # checked-out installer's own helper and asserts absolute post-fix counts,
+    # so it needs no Git history and runs from any release export. The
+    # motivating before/after numbers are retained in
+    # docs/development/AUTOSAVE-HELPER-2026-10-13.md.
+
+    reuse_ops = ('open', 'close', 'stat', 'lstat', 'fstat', 'scandir', 'listdir', 'read')
+    def reuse_counted(call, target):
+        counts = collections.Counter(dict.fromkeys(reuse_ops + (
+            'load_save', 'load_save_deep', 'load_save_metadata', 'load_save_scan_metadata',
+            'manifest_reads', 'manifest_doc', 'strict_json', 'latest_lookup_discovery',
+            'latest_lookup_full_scan', 'sha', 'git_oid', 'bundle_header'), 0))
+        inside_scan = [False]
+        with ExitStack() as stack:
+            for name in reuse_ops:
+                original_op = getattr(os, name)
+                def count_op(*args, _op=original_op, _name=name, **kwargs):
+                    counts[_name] += 1
+                    return _op(*args, **kwargs)
+                stack.enter_context(patch.object(os, name, count_op))
+            real_load = target.load_save
+            def count_load(path, key, deep):
+                counts['load_save'] += 1
+                if deep:
+                    counts['load_save_deep'] += 1
+                elif inside_scan[0]:
+                    counts['load_save_scan_metadata'] += 1
+                else:
+                    counts['load_save_metadata'] += 1
+                return real_load(path, key, deep)
+            stack.enter_context(patch.object(target, 'load_save', count_load))
+            real_scan = target.latest_lookup_full_scan
+            def count_scan(*args, **kwargs):
+                counts['latest_lookup_full_scan'] += 1
+                inside_scan[0] = True
+                try:
+                    return real_scan(*args, **kwargs)
+                finally:
+                    inside_scan[0] = False
+            stack.enter_context(patch.object(target, 'latest_lookup_full_scan', count_scan))
+            for name in ('manifest_doc', 'strict_json', 'latest_lookup_discovery',
+                         'sha', 'git_oid', 'bundle_header'):
+                original_op = getattr(target, name)
+                def count_helper(*args, _op=original_op, _name=name, **kwargs):
+                    counts[_name] += 1
+                    return _op(*args, **kwargs)
+                stack.enter_context(patch.object(target, name, count_helper))
+            for name in ('read_at', 'read_stored_at'):
+                original_op = getattr(target, name)
+                def count_manifest(fd, entry, *args, _op=original_op, **kwargs):
+                    if entry == 'manifest.json':
+                        counts['manifest_reads'] += 1
+                    return _op(fd, entry, *args, **kwargs)
+                stack.enter_context(patch.object(target, name, count_manifest))
+            result = call()
+        return result, dict(counts)
+
+    reuse_source = fixture('reuse-source')
+    put(reuse_source, low, stamp='2001-01-01T00:00:00+00:00')
+    put(reuse_source, high)
+    put(reuse_source, 'f'*32, 'foreign')
+
+    # Post-fix fast-path shape, asserted absolutely from the checked-out
+    # installer: each candidate the fast path tries is deep-validated exactly
+    # once, never duplicated in metadata mode. The stale-hint row documents
+    # the fail-closed fallback: the deep pass itself detects the drift, then
+    # the bounded full scan revalidates store metadata once and deep loads
+    # the winner again.
+    expected_counts = {
+        'plain': dict(load_save=1, load_save_deep=1, load_save_metadata=0,
+                      load_save_scan_metadata=0, latest_lookup_full_scan=0,
+                      latest_lookup_discovery=2),
+        'corrupt-newest': dict(load_save=2, load_save_deep=2, load_save_metadata=0,
+                               load_save_scan_metadata=0, latest_lookup_full_scan=0,
+                               latest_lookup_discovery=2),
+        'stale-hint': dict(load_save=5, load_save_deep=2, load_save_metadata=0,
+                           load_save_scan_metadata=3, latest_lookup_full_scan=1,
+                           latest_lookup_discovery=1),
+    }
+    reuse_evidence = {}
+    for scenario, drift in (('plain', False), ('corrupt-newest', False), ('stale-hint', True)):
+        source_copy = base/('reuse-'+scenario)
+        shutil.copytree(reuse_source, source_copy)
+        if scenario == 'corrupt-newest':
+            pooled = next((source_copy/high/'pool').iterdir())
+            pooled.write_bytes(b'z'*len(pooled.read_bytes()))
+        expected_dir = source_copy
+        if drift:
+            expected_dir = base/('reuse-%s-expected' % scenario)
+            shutil.copytree(source_copy, expected_dir)
+            winner = expected_dir/high
+            doc = json.loads((winner/'manifest.json').read_text())
+            (winner/'manifest.json').write_text(json.dumps(dict(doc, task='changed'))+'\n')
+        directory = base/('reuse-%s-run' % scenario)
+        shutil.copytree(source_copy, directory)
+        real_load = module.load_save
+        mutations = [0]
+        def drifting_load(path, key, deep):
+            if drift and key == high:
+                mutations[0] += 1
+                if mutations[0] == 1:
+                    winner = directory/high
+                    doc = json.loads((winner/'manifest.json').read_text())
+                    (winner/'manifest.json').write_text(json.dumps(dict(doc, task='changed'))+'\n')
+            return real_load(path, key, deep)
+        with patch.object(module, 'load_save', drifting_load):
+            result, counts = reuse_counted(lambda: module.last_good(str(directory), 'wanted', True), module)
+        expected = reference(expected_dir, 'wanted', True)
+        print('REUSE ROW '+json.dumps(dict(scenario=scenario, expected_id=(expected or {}).get('id'),
+                                           counts=counts), sort_keys=True), flush=True)
+        reuse_evidence[scenario] = dict(expected_id=(expected or {}).get('id'), counts=counts)
+        check('reuse %s equal result fields versus the independent reference' % scenario,
+              result == expected)
+        check('reuse %s one full validation per candidate, no duplicate selected '
+              'metadata validation' % scenario,
+              all(counts[name] == wanted for name, wanted in expected_counts[scenario].items())
+              and counts['manifest_doc'] == counts['load_save'])
+        if not drift:
+            check('reuse %s keeps full hashing and Git work for the winner' % scenario,
+                  counts['git_oid'] >= 1 and counts['bundle_header'] >= 1)
+    check('reuse plain selects newest without fallback',
+          reuse_evidence['plain']['expected_id'] == high)
+    check('reuse corrupt newest deep falls back to older save',
+          reuse_evidence['corrupt-newest']['expected_id'] == low)
+    check('reuse stale hint keeps the drifted newest through the fallback',
+          reuse_evidence['stale-hint']['expected_id'] == high)
+
     if os.environ.get('UNIO_LOOKUP_MEASURE'):
         import hashlib
-        prototype_source = subprocess.check_output(['git', '-C', str(SOURCE), 'show',
-            '74b1e22f6d37a3c0948fa34bce711b6ee0b9f18e:unio-install.sh'], text=True)
+        # The exact old/new benchmark is opt-in and needs explicit input: a
+        # saved prototype installer. The default suite never references any
+        # private Git object, so it also runs from a history-less export.
+        prototype_file = os.environ.get('UNIO_LOOKUP_PROTOTYPE_INSTALLER')
+        if not prototype_file:
+            raise RuntimeError('set UNIO_LOOKUP_PROTOTYPE_INSTALLER to a saved '
+                               'prototype unio-install.sh for the old/new benchmark')
+        prototype_source = Path(prototype_file).read_text()
         prototype_body = prototype_source.split("<<'SAVES_PY'\n", 1)[1].split('\nSAVES_PY\n', 1)[0]
         prototype = types.ModuleType('preserved_prototype')
         exec(compile(prototype_body.rsplit('sys.exit(main(sys.argv[1:]))', 1)[0], 'preserved-prototype', 'exec'), prototype.__dict__)

@@ -42992,11 +42992,12 @@ def last_good(store, worker, deep):
     for _, name, archived, hint_doc in candidates:
         try:
             path = archived_path(archive, name) if archived else os.path.join(store, name)
-            loaded = load_save(path, name, False)
+            # One load per candidate: deep performs every metadata check and
+            # returns the manifest itself, so a separate metadata pass would
+            # only repeat that work. Discovery and its recheck bracket the view.
+            loaded = load_save(path, name, deep)
             doc = loaded['manifest']
             mismatch = doc != hint_doc
-            if not mismatch and deep:
-                mismatch = load_save(path, name, True)['manifest'] != doc
         except Refuse:
             continue  # Only an ordinary candidate validation failure may skip.
         if mismatch:
