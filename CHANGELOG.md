@@ -4,6 +4,12 @@ Release notes for Unio. Between releases, each task writes a short
 fragment in `changelog.d/`; the fragments are rolled into this file when a
 version is released.
 
+## 0.5.36 — focused save inspection — 2026-12-05
+
+- Save inspection removes a duplicate metadata pass while retaining full validation of the selected save.
+- The save lookup tests run from a source archive without private Git history.
+- This release includes the Apache-2.0 licensing and attribution already on the main branch.
+
 ## 0.5.35 — automatic lead effort and managed recovery — 2026-11-30
 
 - Opt in to automatic Low and XHigh on a supported, already open Codex conversation. A verified worker wait selects Low. An exact worker completion selects XHigh for a future turn, within the owner’s ceiling.
